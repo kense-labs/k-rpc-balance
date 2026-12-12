@@ -33,3 +33,12 @@ balance_diagnostic(error) -> Diagnostic
 3. 在 wake_at 返回的期限或事件到达时调用 tick。先应用到期地址，再按一秒间隔读取最新状态。跳过的周期不会补算。共享地址保留原尝试，移除的地址令牌失效。wake_at 为 -1 表示已停止。
 4. 用 take_attempt 循环领取到期地址至返回 0。非零令牌仅在本实例内有效。传输建立成功后 report_link 提交 true，失败或断开时提交 false，3 秒后可重试。重复建立、迟到结果及倒退时间均拒绝。调用者在 attempt_slot 为负时取消对应传输。
 5. stop_agent 撤销所有尝试并关闭两个负载均衡池的连接。外部传输由调用者关闭。重新启动同一实例保留序号和单调时钟下界。
+
+## 后端地址缓存
+
+- config_bytes 和 save_config 按 K3s 的 ServerURL 和 ServerAddresses 写入 JSON。只记录默认地址和正式成员，排除纯备用节点。传入 http 或 https，端口显式给出。IPv6 使用方括号。
+- decode_config 和 load_config 严格检查两个字段、默认 URL 完整匹配、原始列表最多 64 项、文件最多 65536 字节。保留首次出现的地址，拒绝非法项、前导零端口、额外字段和重复字段。失败时保留原 Snapshot。
+- update_config 用于单个 Supervisor。返回 0 表示从匹配文件恢复，1 表示用当前池重建缺失、损坏或不匹配的文件，-1 表示文件操作或配置失败。匹配地址不重建已有连接。
+- start_cached 在已停止的 Agent 上启动。以一个 Supervisor 文件恢复，独立 API 池从相同主机和指定 API 端口派生。独立端口模式要求缓存成员使用 Supervisor 的默认端口。返回值同 update_config。缓存不恢复健康状态或令牌。
+- tick_cached 使用与启动时相同的路径和协议，0 无写入，1 写入完成，-1 时间、协议或调度错误，-2 已应用但存盘失败。-2 时保留 dirty 标记，下次调用重试最新生效列表。停止前调用方须自行处理未成功的写入。
+- 由一个写入者在已存在的可信父目录内使用固定路径，拒绝符号链接目标。通过 K 标准库 write_file_atomic 替换普通文件。未提供多写入者协调、父目录竞争防护或断电持久性保证。
