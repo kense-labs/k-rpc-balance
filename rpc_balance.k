@@ -53,16 +53,7 @@ fn apply_object(pool: Pool&, p: const balance_val::Pool&, root: i64, event: cons
     if event == "DELETED" {
         pool = Pool { pool.space, pool.service, pool.port_name, .. }; return 0;
     }
-    let ports = balance_val::obj_get(p, root, "ports"); var port = 0;
-    for i in balance_val::arr_len(p, ports) {
-        let entry = balance_val::arr_get(p, ports, i);
-        if balance_val::obj_get_str(p, entry, "name") != pool.port_name[..] { continue; }
-        if port != 0 || balance_val::obj_get_str(p, entry, "protocol") != "TCP" { return 2; }
-        let number = balance_val::obj_get(p, entry, "port");
-        if number < 0 || p.vals[number].kind != balance_val::KIND_INT { return 1; }
-        port = p.vals[number].ival; if port < 1 || port > 65535 { return 1; }
-    }
-    if port == 0 { return 2; }
+    var port = 0; let rc = tcp_port(p, root, pool.port_name, port); if rc != 0 { return rc; }
     let endpoints = balance_val::obj_get(p, root, "endpoints");
     if endpoints < 0 || p.vals[endpoints].kind != balance_val::KIND_ARR || balance_val::arr_len(p, endpoints) > 100 { return 1; }
     var next = Pool { pool.space, pool.service, pool.port_name, uid, rv, .. };
@@ -224,4 +215,49 @@ fn forward_member(d: Directory&, client: i64, cancel: i64, ms: i64) -> i64 {
     var peer = Peer { .. }; let rc = select_member(d, cancel > 0 && net::poll_read(cancel, 0) != 0, peer);
     if rc != 0 { return rc; }
     return forward_peer(peer, client, cancel, ms);
+}
+
+// Resolve one named Service port. EndpointSlice ports are already resolved
+// target ports. The owner configures the virtual interface and socket lifetime.
+struct Binding {
+    space: u8[..63], service: u8[..63], port_name: u8[..63],
+    uid:   u8[..128] = "", version: u8[..255] = "", address: u8[..15] = "", port: i64 = 0,
+}
+fn service_event(b: Binding&, cidr: const u8[:], line: const u8[:]) -> i64 {
+    if line.len > 1048576 || b.space.len == 0 || b.service.len == 0 || b.port_name.len == 0 { return 1; }
+    var p = balance_val::Pool { .. }; let root, err = balance_val::parse_json(p, line);
+    if root < 0 || err.len != 0 { return 1; }
+    let op = balance_val::obj_get_str(p, root, "type");
+    if op != "ADDED" && op != "MODIFIED" && op != "DELETED" { return 1; }
+    if (op == "ADDED") != (b.uid.len == 0) { return 2; }
+    let obj = balance_val::obj_get(p, root, "object");
+    if balance_val::obj_get_str(p, obj, "kind") != "Service" || balance_val::obj_get_str(p, obj, "apiVersion") != "v1" { return 1; }
+    let meta = balance_val::obj_get(p, obj, "metadata");
+    let uid = balance_val::obj_get_str(p, meta, "uid"); let rv = balance_val::obj_get_str(p, meta, "resourceVersion");
+    if uid.len == 0 || uid.len > 128 || rv.len == 0 || rv.len > 255 { return 1; }
+    if balance_val::obj_get_str(p, meta, "name") != b.service[..] || balance_val::obj_get_str(p, meta, "namespace") != b.space[..] || (b.uid.len > 0 && uid != b.uid[..]) { return 2; }
+    if op == "DELETED" { b = Binding { b.space, b.service, b.port_name, .. }; return 0; }
+    let spec = balance_val::obj_get(p, obj, "spec"); let address = balance_val::obj_get_str(p, spec, "clusterIP");
+    if balance_val::obj_get_str(p, spec, "type") != "ClusterIP" || !valid(address) || !balance_ip::contains_ip(cidr, address) { return 1; }
+    if b.uid.len > 0 && address != b.address[..] { return 2; }
+    if balance_val::obj_has(p, spec, "clusterIPs") {
+        let ips = balance_val::obj_get(p, spec, "clusterIPs");
+        if balance_val::arr_len(p, ips) != 1 || balance_val::as_str(p, balance_val::arr_get(p, ips, 0)) != address { return 1; }
+    }
+    var port = 0; let rc = tcp_port(p, spec, b.port_name, port); if rc != 0 { return rc; }
+    if rv == b.version[..] && port != b.port { return 2; }
+    b = Binding { b.space, b.service, b.port_name, uid, rv, address, port }; return 0;
+}
+fn tcp_port(p: const balance_val::Pool&, root: i64, name: const u8[:], out: i64&) -> i64 {
+    let ports = balance_val::obj_get(p, root, "ports"); var port = 0;
+    for i in balance_val::arr_len(p, ports) {
+        let entry = balance_val::arr_get(p, ports, i);
+        if balance_val::obj_get_str(p, entry, "name") != name { continue; }
+        if port != 0 || balance_val::obj_get_str(p, entry, "protocol") != "TCP" { return 2; }
+        let number = balance_val::obj_get(p, entry, "port");
+        if number < 0 || p.vals[number].kind != balance_val::KIND_INT { return 1; }
+        port = p.vals[number].ival; if port < 1 || port > 65535 { return 1; }
+    }
+    if port == 0 { return 2; }
+    out = port; return 0;
 }

@@ -76,7 +76,32 @@ fn main() {
         }
         law(index, valid, rc == 0, post); index += 1;
     } } } } }
+    for prior in 2 { for op in 4 { for issue in 9 {
+        binding_law(index, prior, op, issue); index += 1;
+    } } }
 }
 fn record(op: const u8[:], name: const u8[:], uid: const u8[:], ip: i64, port: i64, ready: bool) -> u8[>..] {
     return str("{\"type\":\"", op, "\",\"object\":{\"apiVersion\":\"discovery.k8s.io/v1\",\"kind\":\"EndpointSlice\",\"addressType\":\"IPv4\",\"metadata\":{\"name\":\"", name, "\",\"namespace\":\"ns\",\"uid\":\"", uid, "\",\"resourceVersion\":\"v\",\"labels\":{\"kubernetes.io/service-name\":\"svc\"}},\"ports\":[{\"name\":\"http\",\"protocol\":\"TCP\",\"port\":", port, "}],\"endpoints\":[{\"addresses\":[\"10.0.0.", ip, "\"],\"conditions\":{\"ready\":", if ready { "true" } else { "false" }, "}}]}}");
+}
+fn binding_law(index: i64, prior: i64, op: i64, issue: i64) {
+    let actions = ["ADDED", "MODIFIED", "DELETED", "OTHER"];
+    let ip = if issue == 1 { "10.44.0.1" } else if issue == 2 { "10.43.0.21" } else { "10.43.0.20" };
+    let uid = if issue == 3 { "b" } else { "a" };
+    let name = if issue == 4 { "other" } else { "store" };
+    let port = if issue == 5 { 65536 } else { 8080 };
+    let protocol = if issue == 6 { "UDP" } else { "TCP" };
+    let rv = if issue == 7 { "old" } else if issue == 8 { "" } else { "new" };
+    let line = str("{\"type\":\"", actions[op], "\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Service\",\"metadata\":{\"name\":\"", name, "\",\"namespace\":\"default\",\"uid\":\"", uid, "\",\"resourceVersion\":\"", rv, "\"},\"spec\":{\"type\":\"ClusterIP\",\"clusterIP\":\"", ip, "\",\"ports\":[{\"name\":\"http\",\"protocol\":\"", protocol, "\",\"port\":", port, "}]}}}");
+    var b = rpc_balance::Binding { "default", "store", "http", .. };
+    if prior == 1 { b = rpc_balance::Binding { "default", "store", "http", "a", "old", "10.43.0.20", 80 }; }
+    let ok = rpc_balance::service_event(b, "10.43.0.0/16", line) == 0;
+    let add = op == 0 && prior == 0 && (issue == 0 || issue == 2 || issue == 3 || issue == 7);
+    let change = op == 1 && prior == 1 && issue == 0;
+    let drop = op == 2 && prior == 1 && issue != 3 && issue != 4 && issue != 8;
+    let want = add || change || drop;
+    var post = b.service[..] == "store" && b.space[..] == "default" && b.port_name[..] == "http";
+    if add || change { post = post && b.version[..] == rv && b.uid[..] == uid && b.address[..] == ip && b.port == 8080; }
+    else if drop || prior == 0 { post = post && b.version.len == 0 && b.uid.len == 0 && b.address.len == 0 && b.port == 0; }
+    else { post = post && b.version[..] == "old" && b.uid[..] == "a" && b.address[..] == "10.43.0.20" && b.port == 80; }
+    law(index, want, ok, post);
 }
