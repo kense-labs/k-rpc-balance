@@ -88,6 +88,12 @@ fn main() {
     for a in 4 { for b in 4 { for c in 4 { for d in 4 {
         membership_law(index, a, b, c, d); index += 1;
     } } } }
+    for split in 2 { for first in 5 { for second in 5 { for time in 6 {
+        debounce_law(index, split, first, second, time); index += 1;
+    } } } }
+    for split in 2 { for event in 4 { for step in 5 { for offset in 3 {
+        retry_law(index, split, event, step, offset); index += 1;
+    } } } }
 }
 fn record(op: const u8[:], name: const u8[:], uid: const u8[:], ip: i64, port: i64, ready: bool) -> u8[>..] {
     return str("{\"type\":\"", op, "\",\"object\":{\"apiVersion\":\"discovery.k8s.io/v1\",\"kind\":\"EndpointSlice\",\"addressType\":\"IPv4\",\"metadata\":{\"name\":\"", name, "\",\"namespace\":\"ns\",\"uid\":\"", uid, "\",\"resourceVersion\":\"v\",\"labels\":{\"kubernetes.io/service-name\":\"svc\"}},\"ports\":[{\"name\":\"http\",\"protocol\":\"TCP\",\"port\":", port, "}],\"endpoints\":[{\"addresses\":[\"10.0.0.", ip, "\"],\"conditions\":{\"ready\":", if ready { "true" } else { "false" }, "}}]}}");
@@ -176,4 +182,67 @@ fn membership_law(index: i64, a: i64, b: i64, c: i64, d: i64) {
     var actual = 0;
     for i in 65 { if p.servers[i].id != 0 { actual += 1; } }
     law(index, d != 3, got, post && actual == expected);
+}
+fn stage(a: rpc_balance::Agent&, op: i64, port: i64, now: i64) -> bool {
+    let host = if op == 1 { "base" } else if op == 2 { "::1" } else if op == 3 { "bad host" } else { "other" };
+    let x = rpc_balance::Address { host, port };
+    let targets = [x, x];
+    if op == 0 { return rpc_balance::stage_addresses(a, targets[..0], now); }
+    return rpc_balance::stage_addresses(a, targets, now);
+}
+fn debounce_law(index: i64, dual: i64, first: i64, second: i64, time: i64) {
+    var a = rpc_balance::Agent { .. };
+    let fallback = rpc_balance::Address { "base", 6443 };
+    let port = if dual == 1 { 9443 } else { 6443 };
+    let times = [2999999999, 3000000000, 3000000001, 3999999999, 4000000000, 4000000001];
+    let now = times[time];
+    var addr = rpc_balance::Address { .. };
+    assert(rpc_balance::start_agent(a, fallback, dual * 9443, 0));
+    let token = rpc_balance::take_attempt(a, addr);
+    let left = stage(a, first, port, 0); let right = stage(a, second, port, 1000000000);
+    assert(rpc_balance::tick(a, now));
+    let latest = second != 0 && second != 3;
+    var selected = if latest { second } else { first };
+    if selected == 3 { selected = 0; }
+    let waiting = selected != 0 && (time == 0 || (latest && time < 4));
+    if waiting { selected = 0; }
+    let hosts = ["base", "base", "::1", "", "other"];
+    let host = hosts[selected];
+    let old = rpc_balance::attempt_slot(a, token);
+    let fresh = rpc_balance::take_attempt(a, addr);
+    var post = left == (first != 3) && right == (second != 3) && (a.size > 0) == waiting;
+    post = post && addr.host[..] == host && addr.port == 6443 && a.links[1].addr.port == 0;
+    post = post && (old >= 0) == (host == "base") && a.supervisor.servers[0].fallback;
+    let slot = if host == "base" { 0 } else { 1 };
+    let state = if selected == 0 { 2 } else { 3 };
+    post = post && a.supervisor.servers[slot].state == state && a.supervisor.servers[slot].addr.host[..] == host;
+    if dual == 1 { post = post && a.api.servers[slot].state == state && a.api.servers[slot].addr.host[..] == host && a.api.servers[slot].addr.port == port; }
+    else { post = post && a.api.servers[0].id == 0; }
+    law(index, host != "base", fresh > 0, post);
+}
+fn retry_law(index: i64, dual: i64, event: i64, step: i64, offset: i64) {
+    var a = rpc_balance::Agent { .. };
+    let fallback = rpc_balance::Address { "base", 6443 };
+    var addr = rpc_balance::Address { .. };
+    let port = if dual == 1 { 9443 } else { 6443 };
+    assert(rpc_balance::start_agent(a, fallback, dual * 9443, 0) && stage(a, 1, port, 0));
+    let id = rpc_balance::take_attempt(a, addr);
+    if event > 0 { assert(rpc_balance::report_link(a, id, true, 100)); }
+    assert(rpc_balance::tick(a, 3000000000));
+    if event < 2 { assert(rpc_balance::report_link(a, id, false, 3000000000)); }
+    if event == 2 { assert(!rpc_balance::report_link(a, id, true, 3000000000)); }
+    if event == 3 { rpc_balance::stop_agent(a); }
+    let now = 3000000000 + step * 1000000000 + offset - 1;
+    let accepted = rpc_balance::tick(a, now);
+    let wake = rpc_balance::wake_at(a);
+    let retry = rpc_balance::take_attempt(a, addr);
+    let expected_wake = if event == 3 { -1 } else if event < 2 && now >= 6000000000 { now } else if event < 2 && now >= 5000000000 { 6000000000 } else if now < 4000000000 { 4000000000 } else { now + 1000000000 };
+    var post = wake == expected_wake && accepted == (event != 3 && now >= 3000000000);
+    let states = [3, 4, 4, 0];
+    var expected = states[event];
+    if event == 2 && now >= 4000000000 { expected = 6; }
+    post = post && a.supervisor.servers[0].state == expected && (rpc_balance::attempt_slot(a, id) >= 0) == (event == 2);
+    if dual == 1 { post = post && a.api.servers[0].state == expected; }
+    if event != 2 { post = post && !rpc_balance::report_link(a, id, true, 8000000000); }
+    law(index, event < 2 && now >= 6000000000, retry > id, post);
 }

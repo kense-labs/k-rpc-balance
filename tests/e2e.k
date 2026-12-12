@@ -27,6 +27,7 @@ fn transfer(l: i64, mode: i64) {
     assert(rpc_balance::relay(b, c, stop, 1000) == 0); check(d, messages); check(a, "reply\0ok");
 }
 fn main() {
+    agent_sync(); agent_capacity();
     supervisor(); policies(false); policies(true);
     compete(false); compete(true); standby_drain(); full_list();
     capacity();
@@ -192,4 +193,71 @@ fn full_list() {
     assert(rpc_balance::configure(p, members[1..], fallback));
     assert(rpc_balance::server_slot(p, members[0]) < 0 && rpc_balance::server_slot(p, members[64]) == 0);
     rpc_balance::shutdown(p);
+}
+
+fn agent_sync() {
+    let s = net::listen_tcp("127.0.0.1", 0); let l = net::listen_tcp("127.0.0.1", 0);
+    assert(s > 0 && l > 0); defer net::close(s); defer net::close(l);
+    let sup = local(s); let api = local(l);
+    var a = rpc_balance::Agent { .. };
+    assert(rpc_balance::start_agent(a, sup, api.port, 0));
+    var addr = rpc_balance::Address { .. };
+    let token = rpc_balance::take_attempt(a, addr);
+    assert(token > 0 && rpc_balance::same_address(addr, sup));
+    assert(rpc_balance::report_link(a, token, true, 0));
+    let unwanted = rpc_balance::Address { "::1", api.port };
+    let updates = [unwanted, api, api];
+    assert(rpc_balance::stage_addresses(a, updates[..1], 0));
+    assert(rpc_balance::stage_addresses(a, updates[1..], 1000000000));
+    assert(rpc_balance::stage_addresses(a, updates[..0], 2000000000));
+    assert(rpc_balance::tick(a, 3000000000) && a.supervisor.servers[0].state == 2);
+    assert(rpc_balance::tick(a, 4000000000) && a.supervisor.servers[0].state == 4 && a.api.servers[0].state == 4);
+    assert(a.links[0].attempt == token && rpc_balance::take_attempt(a, addr) == 0);
+    let ts, cs = open_channel(a.supervisor, s); defer net::close(cs);
+    let ta, ca = open_channel(a.api, l); defer net::close(ca);
+    assert(rpc_balance::tick(a, 4999999999) && a.api.servers[0].state == 4);
+    assert(rpc_balance::tick(a, 5000000000) && a.api.servers[0].state == 7 && a.supervisor.servers[0].state == 7);
+    assert(rpc_balance::report_link(a, token, false, 5000000001));
+    assert(!rpc_balance::report_link(a, token, true, 5000000002));
+    assert(rpc_balance::tick(a, 6000000000) && a.api.servers[0].state == 1 && a.supervisor.servers[0].state == 1);
+    check(cs, ""); check(ca, "");
+    assert(!rpc_balance::release(a.supervisor, ts) && !rpc_balance::release(a.api, ta));
+    assert(rpc_balance::tick(a, 8000000000) && rpc_balance::take_attempt(a, addr) == 0);
+    assert(rpc_balance::tick(a, 8000000001));
+    let next = rpc_balance::take_attempt(a, addr);
+    assert(next > token && rpc_balance::report_link(a, next, true, 8000000001));
+    assert(rpc_balance::tick(a, 9000000000) && rpc_balance::tick(a, 10000000000));
+    assert(a.api.servers[0].state == 6 && a.supervisor.servers[0].state == 6);
+    assert(rpc_balance::stage_addresses(a, updates[..1], 10000000000));
+    assert(rpc_balance::tick(a, 13000000000) && rpc_balance::attempt_slot(a, next) < 0);
+    assert(!rpc_balance::report_link(a, next, false, 13000000000));
+    let ipv6 = rpc_balance::take_attempt(a, addr);
+    assert(ipv6 > next && addr.host[..] == "::1" && addr.port == sup.port);
+    assert(a.api.servers[1].addr.port == api.port && a.api.servers[1].state == 3);
+    rpc_balance::stop_agent(a);
+    assert(!rpc_balance::report_link(a, ipv6, true, 13000000001));
+    assert(rpc_balance::start_agent(a, sup, 0, 13000000001));
+    assert(rpc_balance::take_attempt(a, addr) > ipv6);
+    rpc_balance::stop_agent(a);
+}
+fn agent_capacity() {
+    let fallback = rpc_balance::Address { "localhost", 6443 };
+    var a = rpc_balance::Agent { .. };
+    assert(rpc_balance::start_agent(a, fallback, 0, 0));
+    var set: rpc_balance::Address[65] = [fallback; 65];
+    for i in 65 { set[i].port = 20000 + i; }
+    assert(rpc_balance::stage_addresses(a, set[..64], 0));
+    assert(!rpc_balance::stage_addresses(a, set, 1000000000));
+    assert(rpc_balance::tick(a, 3000000000));
+    var target = rpc_balance::Address { .. };
+    for i in 64 {
+        let id = rpc_balance::take_attempt(a, target);
+        assert(id > 0 && target.port == 20000 + i && rpc_balance::report_link(a, id, true, 3000000000));
+    }
+    assert(rpc_balance::take_attempt(a, target) == 0 && rpc_balance::tick(a, 4000000000));
+    assert(rpc_balance::stage_addresses(a, set[1..], 4000000000));
+    assert(rpc_balance::tick(a, 7000000000));
+    assert(rpc_balance::take_attempt(a, target) > 0 && target.port == 20064);
+    assert(rpc_balance::take_attempt(a, target) == 0);
+    rpc_balance::stop_agent(a);
 }

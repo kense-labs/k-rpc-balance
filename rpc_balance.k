@@ -368,7 +368,9 @@ fn transition(state: i64, dial: bool, ok: bool, count: i64, age_ns: i64) -> i64 
     return state;
 }
 fn record_result(p: Supervisor&, i: i64, dial: bool, ok: bool) {
-    let now = clock_ns();
+    record_at(p, i, dial, ok, clock_ns());
+}
+fn record_at(p: Supervisor&, i: i64, dial: bool, ok: bool, now: i64) {
     let old = p.servers[i].state;
     let count = p.servers[i].connections;
     var next = transition(old, dial, ok, count, now - p.servers[i].changed);
@@ -476,4 +478,135 @@ fn dial(p: Supervisor&, cancel: i64, ms: i64) -> i64, i64 {
         if p.channels[slot].id != 0 { return 0, p.serial; }
     }
     return 6, 0;
+}
+
+// Agent address reconciliation. The transport owns each session and reports
+// establishment and termination. All timestamps use one monotonic ns clock.
+struct Link {
+    addr:     Address = Address { .. }, attempt: i64 = 0, result: i64 = 0,
+    retry_at: i64     = 0, connected: bool = false,
+}
+struct Agent {
+    supervisor: Supervisor  = Supervisor { .. }, api: Supervisor = Supervisor { .. },
+    fallback:   Address     = Address { .. }, api_port: i64 = 0,
+    links:      Link[64]    = [Link { .. }; 64],
+    pending:    Address[64] = [Address { .. }; 64], size: i64 = 0,
+    due:        i64         = 0, poll_at: i64 = 0, now: i64 = 0, serial: i64 = 0,
+}
+fn valid_time(a: const Agent&, now: i64) -> bool {
+    return now >= a.now && now <= 9223372033854775807;
+}
+fn start_agent(a: Agent&, fallback: const Address&, api_port: i64, now: i64) -> bool {
+    if a.fallback.port != 0 || !valid_time(a, now) || !address_ok(fallback) || api_port < 0 || api_port > 65535 { return false; }
+    if a.supervisor.serial > 9223372036854775742 || a.api.serial > 9223372036854775742 { return false; }
+    if !configure(a.supervisor, a.pending[..0], fallback) { return false; }
+    if api_port != 0 {
+        let target = Address { fallback.host, api_port };
+        if !configure(a.api, a.pending[..0], target) { return false; }
+    }
+    a.fallback = fallback; a.api_port = api_port; a.now = now; a.poll_at = now;
+    a.links[0] = Link { fallback, .. };
+    return true;
+}
+fn stop_agent(a: Agent&) {
+    shutdown(a.supervisor); shutdown(a.api);
+    for i in 64 { a.links[i] = Link { .. }; }
+    a.size = 0; a.due = 0; a.fallback = Address { .. };
+}
+fn stage_addresses(a: Agent&, addresses: const Address[:], now: i64) -> bool {
+    if a.fallback.port == 0 || !valid_time(a, now) || addresses.len > 64 { return false; }
+    for i in addresses.len {
+        if !address_ok(addresses[i]) || (a.api_port != 0 && addresses[i].port != a.api_port) { return false; }
+    }
+    a.now = now;
+    if addresses.len > 0 {
+        for i in addresses.len { a.pending[i] = addresses[i]; }
+        a.size = addresses.len; a.due = now + 3000000000;
+    }
+    return true;
+}
+fn reconcile_agent(a: Agent&, now: i64) -> bool {
+    if a.size == 0 || !valid_time(a, now) || now < a.due { return false; }
+    if a.supervisor.serial > 9223372036854775742 || a.api.serial > 9223372036854775742 { return false; }
+    var targets: Address[64] = [Address { .. }; 64];
+    var n = 0;
+    for i in a.size {
+        var target = a.pending[i];
+        if a.api_port != 0 { target.port = a.fallback.port; }
+        if !listed(target, targets[..n]) { targets[n] = target; n += 1; }
+    }
+    if !configure(a.supervisor, targets[..n], a.fallback) { return false; }
+    if a.api_port != 0 {
+        let fallback = Address { a.fallback.host, a.api_port };
+        if !configure(a.api, a.pending[..a.size], fallback) { return false; }
+    }
+    var links: Link[64] = [Link { .. }; 64];
+    for i in n {
+        links[i] = Link { targets[i], .. };
+        for j in 64 {
+            if same_address(a.links[j].addr, targets[i]) { links[i] = a.links[j]; break; }
+        }
+    }
+    a.links = links; a.size = 0; a.due = 0;
+    return true;
+}
+// Apply settled endpoints before consuming reports, even if both timers fire.
+fn tick(a: Agent&, now: i64) -> bool {
+    if a.fallback.port == 0 || !valid_time(a, now) { return false; }
+    if a.size > 0 && now >= a.due && !reconcile_agent(a, now) { return false; }
+    a.now = now;
+    if now < a.poll_at { return true; }
+    a.poll_at = now + 1000000000;
+    for i in 64 {
+        let result = a.links[i].result;
+        if result == 0 { continue; }
+        let j = server_slot(a.supervisor, a.links[i].addr);
+        if j >= 0 { record_at(a.supervisor, j, false, result == 2, now); }
+        if a.api_port != 0 {
+            let target = Address { a.links[i].addr.host, a.api_port };
+            let k = server_slot(a.api, target);
+            if k >= 0 { record_at(a.api, k, false, result == 2, now); }
+        }
+    }
+    return true;
+}
+// Returns zero if no attempt is due. The driver cancels attempts that are
+// absent after reconciliation. The attempt sequence survives stop/start.
+fn take_attempt(a: Agent&, target: Address&) -> i64 {
+    if a.serial == 9223372036854775807 { return 0; }
+    for i in 64 {
+        if a.links[i].addr.port != 0 && a.links[i].attempt == 0 && a.links[i].retry_at <= a.now {
+            a.serial += 1; a.links[i].attempt = a.serial;
+            target = a.links[i].addr;
+            return a.serial;
+        }
+    }
+    return 0;
+}
+fn attempt_slot(a: const Agent&, token: i64) -> i64 {
+    if token > 0 { for i in 64 { if a.links[i].attempt == token { return i; } } }
+    return -1;
+}
+fn report_link(a: Agent&, token: i64, connected: bool, now: i64) -> bool {
+    let i = attempt_slot(a, token);
+    if i < 0 || !valid_time(a, now) || (connected && a.links[i].connected) { return false; }
+    a.now = now;
+    a.links[i].connected = connected;
+    a.links[i].result = if connected { 2 } else { 1 };
+    if !connected {
+        a.links[i].attempt = 0; a.links[i].retry_at = now + 3000000000;
+    }
+    return true;
+}
+// Earliest timer for a single-owner driver. -1 means stopped.
+fn wake_at(a: const Agent&) -> i64 {
+    if a.fallback.port == 0 { return -1; }
+    var next = a.poll_at;
+    if a.size > 0 && a.due < next { next = a.due; }
+    for i in 64 {
+        if a.serial < 9223372036854775807 && a.links[i].addr.port > 0 && a.links[i].attempt == 0 && a.links[i].retry_at < next {
+            next = a.links[i].retry_at;
+        }
+    }
+    return if next < a.now { a.now } else { next };
 }
