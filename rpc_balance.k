@@ -137,12 +137,91 @@ fn relay(client: i64, backend: i64, cancel: i64, ms: i64) -> i64 {
 // Caller owns the accepted socket. The backend socket is always closed here.
 fn forward(pool: Pool&, client: i64, cancel: i64, ms: i64) -> i64 {
     if client <= 0 || cancel < 0 || cancel == client || ms < 1 || ms > 60000 { return 1; }
-    let start = clock_ns(); var peer = Peer { .. };
+    var peer = Peer { .. };
     let rc = choose_peer(pool, cancel > 0 && net::poll_read(cancel, 0) != 0, peer);
     if rc != 0 { return rc; }
+    return forward_peer(peer, client, cancel, ms);
+}
+fn forward_peer(peer: const Peer&, client: i64, cancel: i64, ms: i64) -> i64 {
+    if client <= 0 || cancel < 0 || client == cancel || ms < 1 || ms > 60000 || !valid(peer.host) || peer.port < 1 || peer.port > 65535 { return 1; }
+    let start = clock_ns();
     let backend = net::connect_tcp(peer.host, peer.port as i32, ms as i32);
     if backend <= 0 { return 6; } defer net::close(backend);
     let left = ms - (clock_ns() - start) / 1000000;
     if left <= 0 { return 5; }
     return relay(client, backend, cancel, left);
+}
+
+// A directory represents one filtered watch. Sequence numbers are assigned
+// at stream ingress and remain separate from opaque resource versions.
+struct Shard {
+    name: u8[..253] = "",
+    pool: Pool      = Pool { "", "", "", .. },
+}
+struct Directory {
+    space:  u8[..63], service: u8[..63], port_name: u8[..63],
+    shards: Shard[8]  = [Shard { .. }; 8], sequence: i64 = 0,
+    peers:  Peer[800] = [Peer { .. }; 800], count: i64 = 0, cursor: i64 = 0,
+}
+fn same_peer(a: const Peer&, b: const Peer&) -> bool {
+    return a.port == b.port && a.host[..] == b.host[..];
+}
+fn merge_event(d: Directory&, sequence: i64, line: const u8[:]) -> i64 {
+    if sequence < 1 || sequence - 1 != d.sequence || line.len > 1048576 { return 1; }
+    if d.count < 0 || d.count > 800 || d.cursor < 0 || (d.count > 0 && d.cursor >= d.count) { return 1; }
+    var p = balance_val::Pool { .. }; let root, err = balance_val::parse_json(p, line);
+    if root < 0 || err.len != 0 { return 1; }
+    let op = balance_val::obj_get_str(p, root, "type");
+    if op != "ADDED" && op != "MODIFIED" && op != "DELETED" { return 1; }
+    let obj = balance_val::obj_get(p, root, "object"); let meta = balance_val::obj_get(p, obj, "metadata");
+    let name = balance_val::obj_get_str(p, meta, "name");
+    let uid = balance_val::obj_get_str(p, meta, "uid");
+    if name.len == 0 || name.len > 253 || uid.len == 0 { return 1; }
+    var slot = -1; var free_slot = -1;
+    for i in 8 {
+        if d.shards[i].name.len == 0 { if free_slot < 0 { free_slot = i; } continue; }
+        let by_name = d.shards[i].name[..] == name;
+        let by_uid = d.shards[i].pool.uid[..] == uid;
+        if by_name != by_uid { return 2; }
+        if by_name { slot = i; }
+    }
+    var update = Pool { d.space, d.service, d.port_name, .. };
+    if op == "ADDED" {
+        if slot >= 0 || free_slot < 0 { return 2; }
+        slot = free_slot;
+    } else {
+        if slot < 0 { return 2; }
+        update = d.shards[slot].pool;
+    }
+    let rc = apply_object(update, p, obj, op);
+    if rc != 0 { return rc; }
+    // Stage the union so invalid input never changes the active directory.
+    var unique: Peer[800] = [Peer { .. }; 800]; var size = 0; var cursor = 0;
+    for i in 8 {
+        let part = if i == slot { update } else { d.shards[i].pool };
+        if part.count < 0 || part.count > 100 { return 1; }
+        for j in part.count {
+            let member = part.peers[j]; var duplicate = false;
+            for k in size { if same_peer(unique[k], member) { duplicate = true; break; } }
+            if duplicate { continue; }
+            if d.count > 0 && same_peer(d.peers[d.cursor], member) { cursor = size; }
+            unique[size] = member; size += 1;
+        }
+    }
+    d.shards[slot] = if op == "DELETED" { Shard { .. } } else { Shard { name, update } };
+    d.peers = unique; d.count = size; d.cursor = cursor; d.sequence = sequence; return 0;
+}
+fn select_member(d: Directory&, cancelled: bool, out: Peer&) -> i64 {
+    if cancelled { return 4; }
+    if d.count == 0 { return 3; }
+    if d.count < 0 || d.count > 800 || d.cursor < 0 || d.cursor >= d.count { return 1; }
+    let peer = d.peers[d.cursor];
+    if peer.port < 1 || peer.port > 65535 || !valid(peer.host) { return 1; }
+    out = peer; d.cursor = (d.cursor + 1) % d.count; return 0;
+}
+fn forward_member(d: Directory&, client: i64, cancel: i64, ms: i64) -> i64 {
+    if client <= 0 || cancel < 0 || cancel == client || ms < 1 || ms > 60000 { return 1; }
+    var peer = Peer { .. }; let rc = select_member(d, cancel > 0 && net::poll_read(cancel, 0) != 0, peer);
+    if rc != 0 { return rc; }
+    return forward_peer(peer, client, cancel, ms);
 }

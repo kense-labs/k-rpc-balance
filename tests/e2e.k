@@ -25,6 +25,7 @@ fn transfer(l: i64, mode: i64) {
     assert(rpc_balance::relay(b, c, stop, 1000) == 0); check(d, messages); check(a, "reply\0ok");
 }
 fn main() {
+    capacity();
     let l = net::listen_tcp("127.0.0.1", 0); assert(l > 0); defer net::close(l);
     for mode in 4 { transfer(l, mode); }
     let prefix = "{\"apiVersion\":\"discovery.k8s.io/v1\",\"kind\":\"EndpointSlice\",\"addressType\":\"IPv4\",\"metadata\":{\"name\":\"s\",\"namespace\":\"ns\",\"uid\":\"u\",\"resourceVersion\":\"";
@@ -50,4 +51,27 @@ fn main() {
     assert(rpc_balance::choose_peer(stream, false, peer) == 3);
     assert(rpc_balance::apply_event(stream, add) == 0 && stream.count == 2);
     assert(rpc_balance::balance_diagnostic(4) == "cancelled"); print("E2E OK");
+}
+fn event_data(op: const u8[:], slot: i64, id: i64, n: i64) -> u8[>..] {
+    var line = str("{\"type\":\"", op, "\",\"object\":{\"apiVersion\":\"discovery.k8s.io/v1\",\"kind\":\"EndpointSlice\",\"addressType\":\"IPv4\",\"metadata\":{\"name\":\"s", slot, "\",\"namespace\":\"ns\",\"uid\":\"u", id, "\",\"resourceVersion\":\"x\",\"labels\":{\"kubernetes.io/service-name\":\"svc\"}},\"ports\":[{\"name\":\"web\",\"protocol\":\"TCP\",\"port\":8000}],\"endpoints\":[");
+    for i in n {
+        if i > 0 { line.push(44); }
+        line.append(str("{\"addresses\":[\"10.4.", slot, ".", i + 1, "\"],\"conditions\":{\"ready\":true}}"));
+    }
+    line.append("]}}"); return line;
+}
+fn capacity() {
+    var d = rpc_balance::Directory { "ns", "svc", "web", .. };
+    assert(rpc_balance::merge_event(d, 1, event_data("ADDED", 1, 1, 101)) == 1 && d.sequence == 0);
+    for i in 8 { assert(rpc_balance::merge_event(d, i + 1, event_data("ADDED", i, i, 100)) == 0); }
+    assert(d.count == 800 && rpc_balance::merge_event(d, 9, event_data("ADDED", 8, 8, 1)) == 2 && d.sequence == 8);
+    var peer = rpc_balance::Peer { .. };
+    for i in 800 {
+        assert(rpc_balance::select_member(d, false, peer) == 0 && peer.host[..] == str("10.4.", i / 100, ".", i % 100 + 1));
+    }
+    assert(d.cursor == 0 && rpc_balance::select_member(d, true, peer) == 4 && d.cursor == 0);
+    assert(rpc_balance::merge_event(d, 9, event_data("DELETED", 0, 0, 0)) == 0 && d.count == 700);
+    assert(rpc_balance::merge_event(d, 10, event_data("ADDED", 0, 9, 1)) == 0 && d.count == 701);
+    assert(rpc_balance::merge_event(d, 11, event_data("DELETED", 0, 0, 0)) == 2 && d.count == 701 && d.sequence == 10);
+    assert(rpc_balance::select_member(d, false, peer) == 0 && peer.host[..] == "10.4.1.1");
 }

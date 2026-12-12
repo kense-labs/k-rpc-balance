@@ -51,4 +51,32 @@ fn main() {
         let version = if want { if op == 2 { "" } else { "new" } } else if prior == 1 { "old" } else { "" };
         law(index, want, ok, state.count == expected && state.uid[..] == uid && state.version[..] == version && state.service[..] == "svc" && (expected == 0 || state.peers[0].host[..] == "10.0.0.4")); index += 1;
     } } }
+    for ip in 2 { for port in 2 { for ready in 2 { for mode in 8 { for advance in 2 {
+        var dir = rpc_balance::Directory { "ns", "svc", "http", .. };
+        let a = record("ADDED", "a", "u", 1, 80, true);
+        let b = record("ADDED", "b", "v", 1 + ip, 80 + port, ready == 1);
+        let first = rpc_balance::merge_event(dir, 1, a);
+        let second = rpc_balance::merge_event(dir, 2, b);
+        let distinct = ready == 1 && (ip != 0 || port != 0);
+        var peer = rpc_balance::Peer { .. };
+        var post = first == 0 && second == 0 && dir.count == (if distinct { 2 } else { 1 });
+        if advance == 1 { post = post && rpc_balance::select_member(dir, false, peer) == 0 && peer.host[..] == "10.0.0.1" && peer.port == 80; }
+        let line = record(if mode == 5 { "ADDED" } else { "DELETED" }, if mode == 4 { "b" } else { "a" }, if mode == 3 { "bad" } else if mode == 6 { "v" } else { "u" }, 1, 80, true);
+        let seq = if mode == 1 { 2 } else if mode == 2 { 4 } else { 3 };
+        let rc = rpc_balance::merge_event(dir, seq, if mode == 7 { "{}" } else { line });
+        let valid = mode == 0;
+        let expected = if valid { ready } else if distinct { 2 } else { 1 };
+        post = post && dir.count == expected && dir.sequence == (if valid { 3 } else { 2 }) && dir.shards[1].pool.uid[..] == "v" && dir.shards[0].name[..] == (if valid { "" } else { "a" });
+        for i in 3 {
+            let code = rpc_balance::select_member(dir, false, peer);
+            if expected == 0 { post = post && code == 3; } else {
+                let use_b = valid || (distinct && (i + advance) % 2 == 1);
+                post = post && code == 0 && peer.host[..] == (if use_b && ip == 1 { "10.0.0.2" } else { "10.0.0.1" }) && peer.port == (if use_b { 80 + port } else { 80 });
+            }
+        }
+        law(index, valid, rc == 0, post); index += 1;
+    } } } } }
+}
+fn record(op: const u8[:], name: const u8[:], uid: const u8[:], ip: i64, port: i64, ready: bool) -> u8[>..] {
+    return str("{\"type\":\"", op, "\",\"object\":{\"apiVersion\":\"discovery.k8s.io/v1\",\"kind\":\"EndpointSlice\",\"addressType\":\"IPv4\",\"metadata\":{\"name\":\"", name, "\",\"namespace\":\"ns\",\"uid\":\"", uid, "\",\"resourceVersion\":\"v\",\"labels\":{\"kubernetes.io/service-name\":\"svc\"}},\"ports\":[{\"name\":\"http\",\"protocol\":\"TCP\",\"port\":", port, "}],\"endpoints\":[{\"addresses\":[\"10.0.0.", ip, "\"],\"conditions\":{\"ready\":", if ready { "true" } else { "false" }, "}}]}}");
 }
