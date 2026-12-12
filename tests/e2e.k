@@ -1,6 +1,7 @@
 import std;
 import rpc_balance from "..";
 import net;
+import os;
 fn pair(l: i64) -> i64, i64 {
     let a = net::connect_tcp("127.0.0.1", net::local_port(l), 1000); let b = net::accept(l, 1000);
     assert(a > 0 && b > 0 && net::set_timeout(a, 1000, 1000) && net::set_timeout(b, 1000, 1000)); return a, b;
@@ -27,6 +28,7 @@ fn transfer(l: i64, mode: i64) {
     assert(rpc_balance::relay(b, c, stop, 1000) == 0); check(d, messages); check(a, "reply\0ok");
 }
 fn main() {
+    cache_cycle();
     agent_sync(); agent_capacity();
     supervisor(); policies(false); policies(true);
     compete(false); compete(true); standby_drain(); full_list();
@@ -260,4 +262,47 @@ fn agent_capacity() {
     assert(rpc_balance::take_attempt(a, target) > 0 && target.port == 20064);
     assert(rpc_balance::take_attempt(a, target) == 0);
     rpc_balance::stop_agent(a);
+}
+fn cache_cycle() {
+    let dir = str("cache-", random_seed()); assert(make_dir(dir));
+    let path = str(dir, "/lb.json"); let alias = str(dir, "/alias");
+    let fallback = rpc_balance::Address { "boot.local", 6443 };
+    let listen = net::listen_tcp("127.0.0.1", 0); assert(listen > 0); defer net::close(listen);
+    let member = local(listen); let members = [member, member];
+    var a = rpc_balance::Agent { .. };
+    assert(rpc_balance::start_cached(a, fallback, 0, 0, "https", path) == 1);
+    assert(rpc_balance::stage_addresses(a, members, 1));
+    assert(rpc_balance::tick_cached(a, 3000000000, "https", path) == 0 && !a.dirty);
+    assert(rpc_balance::tick_cached(a, 3000000001, "https", dir) == -2 && a.dirty);
+    var old = str(""); assert(read_file(path, old) && find(old, "ServerAddresses\": []") >= 0);
+    assert(rpc_balance::tick_cached(a, 3000000002, "https", path) == 1 && !a.dirty);
+    let token, peer = open_channel(a.supervisor, listen); defer net::close(peer);
+    assert(rpc_balance::tick_cached(a, 3000000003, "https", path) == 0);
+    var before = str(""); assert(read_file(path, before));
+    assert(before[..] == str("{\n  \"ServerURL\": \"https://boot.local:6443\",\n  \"ServerAddresses\": [\n    \"127.0.0.1:", member.port, "\"\n  ]\n}"));
+    assert(rpc_balance::update_config(a.supervisor, "https", path) == 0 && rpc_balance::socket_for(a.supervisor, token) > 0);
+    assert(symlink("lb.json", alias) && rpc_balance::update_config(a.supervisor, "https", alias) == -1);
+    assert(!rpc_balance::save_config(a.supervisor, "https", alias) && !rpc_balance::save_config(a.supervisor, "http", dir));
+    assert(delete_file(alias));
+    var after = str(""); assert(read_file(path, after) && before[..] == after[..]);
+    rpc_balance::stop_agent(a); check(peer, "");
+    assert(rpc_balance::start_cached(a, fallback, 0, 4000000000, "https", path) == 0);
+    var target = rpc_balance::Address { .. };
+    assert(rpc_balance::take_attempt(a, target) > 0 && rpc_balance::same_address(target, member));
+    let next, peer2 = open_channel(a.supervisor, listen); defer net::close(peer2);
+    assert(next > token && !rpc_balance::release(a.supervisor, token));
+    assert(write_file(path, "not-json") && rpc_balance::update_config(a.supervisor, "https", path) == 1);
+    assert(rpc_balance::socket_for(a.supervisor, next) > 0);
+    after.clear(); assert(read_file(path, after) && before[..] == after[..]);
+    rpc_balance::stop_agent(a); check(peer2, "");
+    let v6 = rpc_balance::Address { "::1", 6443 }; let set = [v6];
+    var p = rpc_balance::Supervisor { .. };
+    assert(rpc_balance::configure(p, set, fallback) && rpc_balance::save_config(p, "https", path));
+    assert(rpc_balance::start_cached(a, fallback, 9443, 5000000000, "https", path) == 0);
+    assert(a.api.servers[1].addr.host[..] == "::1" && a.api.servers[1].addr.port == 9443 && a.supervisor.servers[1].addr.port == 6443);
+    rpc_balance::stop_agent(a);
+    assert(rpc_balance::start_cached(a, fallback, 0, 6000000000, "http", path) == 1 && a.supervisor.servers[1].id == 0);
+    rpc_balance::stop_agent(a);
+    assert(delete_file(path) && delete_dir(dir));
+    assert(rpc_balance::start_cached(a, fallback, 0, 7000000000, "https", path) == -1 && rpc_balance::wake_at(a) == -1);
 }

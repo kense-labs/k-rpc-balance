@@ -94,6 +94,9 @@ fn main() {
     for split in 2 { for event in 4 { for step in 5 { for offset in 3 {
         retry_law(index, split, event, step, offset); index += 1;
     } } } }
+    for scheme in 2 { for host in 3 { for change in 4 { for issue in 20 {
+        cache_law(index, scheme, host, change, issue); index += 1;
+    } } } }
 }
 fn record(op: const u8[:], name: const u8[:], uid: const u8[:], ip: i64, port: i64, ready: bool) -> u8[>..] {
     return str("{\"type\":\"", op, "\",\"object\":{\"apiVersion\":\"discovery.k8s.io/v1\",\"kind\":\"EndpointSlice\",\"addressType\":\"IPv4\",\"metadata\":{\"name\":\"", name, "\",\"namespace\":\"ns\",\"uid\":\"", uid, "\",\"resourceVersion\":\"v\",\"labels\":{\"kubernetes.io/service-name\":\"svc\"}},\"ports\":[{\"name\":\"http\",\"protocol\":\"TCP\",\"port\":", port, "}],\"endpoints\":[{\"addresses\":[\"10.0.0.", ip, "\"],\"conditions\":{\"ready\":", if ready { "true" } else { "false" }, "}}]}}");
@@ -245,4 +248,38 @@ fn retry_law(index: i64, dual: i64, event: i64, step: i64, offset: i64) {
     if dual == 1 { post = post && a.api.servers[0].state == expected; }
     if event != 2 { post = post && !rpc_balance::report_link(a, id, true, 8000000000); }
     law(index, event < 2 && now >= 6000000000, retry > id, post);
+}
+fn cache_law(index: i64, mode: i64, host: i64, change: i64, issue: i64) {
+    let hosts = ["seed.local", "127.0.0.1", "::1"]; let names = ["seed.local", "127.0.0.1", "[::1]"];
+    let schemes = ["http", "https"];
+    let scheme = schemes[mode]; let fallback = rpc_balance::Address { hosts[host], 6443 };
+    let stored_scheme = if change == 1 { schemes[1 - mode] } else { scheme };
+    let stored_host = if change == 2 { names[(host + 1) % 3] } else { names[host] };
+    let stored_port = if change == 3 { 8443 } else { 6443 };
+    let url = str(stored_scheme, "://", stored_host, ":", stored_port);
+    var data = str("{\"ServerURL\":\"", url, "\",\"ServerAddresses\":");
+    let examples = ["[]", "[\"127.0.0.1:1\"]", "[\"[::1]:65535\"]", "[\"node.local:80\",\"node.local:80\"]", "[\"node.local:80\",\"[::1]:443\"]", "[\"x:0\"]", "[\"x:65536\"]", "[\"x:01\"]", "[\"::1:443\"]", "[\"[node]:80\"]", "[\"x:80\",false]", "[null]", "{}", "null", "[\"x:80\",\"bad host:44\"]", "[\"x:80\"] ,\"ServerAddresses\":[]", "[\"x:80\"]} trailing", "[\"x:80\\u0000\"]"];
+    if issue < 18 { data.append(examples[issue]); }
+    else {
+        data.push('['); for j in issue + 46 {
+            if j > 0 { data.push(','); }
+            data.append(str("\"n:", j + 1, "\""));
+        }
+        data.push(']');
+    }
+    data.push('}');
+    var result = rpc_balance::Snapshot { .. };
+    result.members[0] = fallback; result.count = 1;
+    let valid = rpc_balance::decode_config(data, scheme, fallback, result);
+    let expected = change == 0 && (issue < 5 || issue == 18);
+    var post = result.count == 1 && rpc_balance::same_address(result.members[0], fallback);
+    if expected {
+        if issue == 0 { post = result.count == 0; }
+        else if issue == 1 { post = result.count == 1 && result.members[0].host[..] == "127.0.0.1" && result.members[0].port == 1; }
+        else if issue == 2 { post = result.count == 1 && result.members[0].host[..] == "::1" && result.members[0].port == 65535; }
+        else if issue == 3 { post = result.count == 1 && result.members[0].host[..] == "node.local" && result.members[0].port == 80; }
+        else if issue == 4 { post = result.count == 2 && result.members[0].port == 80 && result.members[1].host[..] == "::1" && result.members[1].port == 443; }
+        else { post = result.count == 64; for j in 64 { post = post && result.members[j].host[..] == "n" && result.members[j].port == j + 1; } }
+    }
+    law(index, expected, valid, post);
 }

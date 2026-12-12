@@ -2,6 +2,7 @@ namespace rpc_balance;
 import std;
 import net;
 import os;
+import json;
 import .internal.balance_ip;
 import .internal.balance_val;
 
@@ -487,6 +488,7 @@ struct Link {
     retry_at: i64     = 0, connected: bool = false,
 }
 struct Agent {
+    dirty:      bool        = false,
     supervisor: Supervisor  = Supervisor { .. }, api: Supervisor = Supervisor { .. },
     fallback:   Address     = Address { .. }, api_port: i64 = 0,
     links:      Link[64]    = [Link { .. }; 64],
@@ -511,7 +513,7 @@ fn start_agent(a: Agent&, fallback: const Address&, api_port: i64, now: i64) -> 
 fn stop_agent(a: Agent&) {
     shutdown(a.supervisor); shutdown(a.api);
     for i in 64 { a.links[i] = Link { .. }; }
-    a.size = 0; a.due = 0; a.fallback = Address { .. };
+    a.dirty = false; a.size = 0; a.due = 0; a.fallback = Address { .. };
 }
 fn stage_addresses(a: Agent&, addresses: const Address[:], now: i64) -> bool {
     if a.fallback.port == 0 || !valid_time(a, now) || addresses.len > 64 { return false; }
@@ -547,7 +549,7 @@ fn reconcile_agent(a: Agent&, now: i64) -> bool {
             if same_address(a.links[j].addr, targets[i]) { links[i] = a.links[j]; break; }
         }
     }
-    a.links = links; a.size = 0; a.due = 0;
+    a.dirty = true; a.links = links; a.size = 0; a.due = 0;
     return true;
 }
 // Apply settled endpoints before consuming reports, even if both timers fire.
@@ -609,4 +611,142 @@ fn wake_at(a: const Agent&) -> i64 {
         }
     }
     return if next < a.now { a.now } else { next };
+}
+
+// K3s lbConfig stores addresses only. Never persist live sockets, health,
+// retry tokens or the current order of outstanding connection attempts.
+struct Snapshot {
+    members: Address[64] = [Address { .. }; 64], count: i64 = 0,
+}
+fn parse_address(s: const u8[:], out: Address&) -> bool {
+    if s.len < 3 || s.len > 261 { return false; }
+    let bracket = s[0] == '[';
+    let start = if bracket { 1 } else { 0 };
+    let sep = if bracket { find(s, "]:") } else { find(s, ":") };
+    if sep <= start || sep - start > 253 { return false; }
+    let host = s[start..sep];
+    if contains(host, ':') != bracket { return false; }
+    let digits = s[sep + 1 + start..];
+    if digits.len == 0 || digits.len > 5 || digits[0] == '0' { return false; }
+    var port = 0;
+    for c in digits { if c < '0' || c > '9' { return false; } port = port * 10 + c - 48; }
+    let a = Address { host, port };
+    if !address_ok(a) { return false; }
+    out = a; return true;
+}
+fn authority(a: const Address&) -> u8[>..] {
+    if a.port == 0 { return str(""); }
+    if contains(a.host, ':') { return str("[", a.host, "]:", a.port); }
+    return str(a.host, ":", a.port);
+}
+fn default_address(p: const Supervisor&) -> Address {
+    for i in 65 { if p.servers[i].fallback { return p.servers[i].addr; } }
+    return Address { .. };
+}
+fn config_bytes(p: const Supervisor&, scheme: const u8[:], out: u8[>..]&) -> bool {
+    if scheme != "https" && scheme != "http" { return false; }
+    let fallback = default_address(p);
+    if fallback.port != 0 && !address_ok(fallback) { return false; }
+    var buf = str("{\n  \"ServerURL\": \"", scheme, "://", authority(fallback), "\",\n  \"ServerAddresses\": [");
+    var n = 0;
+    for i in 65 {
+        if p.servers[i].id == 0 || p.servers[i].state == STANDBY { continue; }
+        if n >= 64 || !address_ok(p.servers[i].addr) { return false; }
+        if n > 0 { buf.push(','); }
+        buf.append(str("\n    \"", authority(p.servers[i].addr), "\"")); n += 1;
+    }
+    if n > 0 { buf.append("\n  "); }
+    buf.append("]\n}"); out.append(buf); return true;
+}
+// Stage the entire list before changing the caller's snapshot.
+fn decode_config(raw: const u8[:], scheme: const u8[:], fallback: const Address&, out: Snapshot&) -> bool {
+    if raw.len > 65536 || (scheme != "https" && scheme != "http") { return false; }
+    if (fallback.port != 0 || fallback.host.len != 0) && !address_ok(fallback) { return false; }
+    var doc: json::Node[>..] = []; var scratch = str("");
+    let root, err = json::parse(raw, doc, scratch);
+    if err.len != 0 { return false; }
+    guard root else { return false; }
+    match root.val { Obj obj => { if obj.count != 2 { return false; } }, _ => { return false; }, }
+    let url, ok = json::as_string(json::member(root, "ServerURL"));
+    let expected = str(scheme, "://", authority(fallback));
+    if !ok || url != expected[..] { return false; }
+    let entries = json::member(root, "ServerAddresses"); guard entries else { return false; }
+    match entries.val { Arr arr => { if arr.count > 64 { return false; } }, _ => { return false; }, }
+    var next = Snapshot { .. };
+    var item = entries.first;
+    while item {
+        let s, valid = json::as_string(item); var a = Address { .. };
+        if !valid || !parse_address(s, a) { return false; }
+        if !listed(a, next.members[..next.count]) { next.members[next.count] = a; next.count += 1; }
+        item .= item.next;
+    }
+    out = next; return true;
+}
+fn cache_path(path: const u8[:]) -> bool {
+    if path.len == 0 || contains(path, 0) { return false; }
+    let kind = stat_kind(path, false); return kind == 0 || kind == 1;
+}
+fn save_config(p: const Supervisor&, scheme: const u8[:], path: const u8[:]) -> bool {
+    var data = str("");
+    return cache_path(path) && config_bytes(p, scheme, data) && write_file_atomic(path, data);
+}
+// 0 matching cache, 1 missing or unusable, -1 I/O or invalid target.
+fn load_config(path: const u8[:], scheme: const u8[:], fallback: const Address&, out: Snapshot&) -> i64 {
+    if !cache_path(path) { return -1; }
+    if stat_kind(path, false) == 0 { return 1; }
+    var data = str(""); var failed = false;
+    let opened = with_read_file(path) {
+        while data.len <= 65536 {
+            let n = it(data, 65537 - data.len);
+            if n < 0 { failed = true; break; }
+            if n == 0 { break; }
+        }
+    };
+    if !opened || failed { return -1; }
+    return if decode_config(data, scheme, fallback, out) { 0 } else { 1 };
+}
+// 0 restored, 1 rewrote a missing/mismatched cache, -1 no change on error.
+fn update_config(p: Supervisor&, scheme: const u8[:], path: const u8[:]) -> i64 {
+    let fallback = default_address(p); var next = Snapshot { .. };
+    let rc = load_config(path, scheme, fallback, next);
+    if rc < 0 { return -1; }
+    if rc == 1 { return if save_config(p, scheme, path) { 1 } else { -1 }; }
+    return if configure(p, next.members[..next.count], fallback) { 0 } else { -1 };
+}
+
+// Boot from the Supervisor file. In split mode, derive the API pool from
+// the same hosts so stale independent caches cannot disagree at startup.
+fn start_cached(a: Agent&, fallback: const Address&, api_port: i64, now: i64, scheme: const u8[:], path: const u8[:]) -> i64 {
+    if a.fallback.port != 0 || (scheme != "https" && scheme != "http") { return -1; }
+    var saved = Snapshot { .. };
+    var rc = load_config(path, scheme, fallback, saved);
+    if rc < 0 { return -1; }
+    if api_port != 0 {
+        for i in saved.count {
+            if saved.members[i].port != fallback.port { rc = 1; break; }
+            saved.members[i].port = api_port;
+        }
+    }
+    var fresh = Agent { .. };
+    fresh.now = a.now; fresh.serial = a.serial;
+    fresh.supervisor.serial = a.supervisor.serial; fresh.api.serial = a.api.serial;
+    fresh.supervisor.weighted = a.supervisor.weighted; fresh.api.weighted = a.api.weighted;
+    if !start_agent(fresh, fallback, api_port, now) { return -1; }
+    if rc == 1 {
+        if !save_config(fresh.supervisor, scheme, path) { return -1; }
+    } else if saved.count > 0 {
+        if !stage_addresses(fresh, saved.members[..saved.count], now) { return -1; }
+        fresh.due = now;
+        if !reconcile_agent(fresh, now) { return -1; }
+    }
+    fresh.dirty = false; a = fresh; return rc;
+}
+
+// Match K3s live updates even on a failed checkpoint. Retry only the newest
+// applied membership on the next call; never publish an unsettled candidate.
+fn tick_cached(a: Agent&, now: i64, scheme: const u8[:], path: const u8[:]) -> i64 {
+    if (scheme != "http" && scheme != "https") || !tick(a, now) { return -1; }
+    if !a.dirty { return 0; }
+    if !save_config(a.supervisor, scheme, path) { return -2; }
+    a.dirty = false; return 1;
 }
