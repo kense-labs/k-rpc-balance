@@ -15,6 +15,8 @@ fn transfer(l: i64, mode: i64) {
     let stop, signal = pair(l); defer net::close(stop); defer net::close(signal);
     if mode == 1 {
         assert(net::write_all(d, "late") && net::write_all(signal, "cancel"));
+        // Independent TCP streams can become readable in either order.
+        assert(net::poll_read(stop, 1000) > 0 && net::poll_read(c, 1000) > 0);
         assert(rpc_balance::relay(b, c, stop, 500) == 4 && net::poll_read(a, 10) == 0); return;
     }
     if mode == 2 { assert(rpc_balance::relay(b, c, stop, 10) == 5 && net::poll_read(a, 5) == 0); return; }
@@ -25,6 +27,8 @@ fn transfer(l: i64, mode: i64) {
     assert(rpc_balance::relay(b, c, stop, 1000) == 0); check(d, messages); check(a, "reply\0ok");
 }
 fn main() {
+    supervisor(); policies(false); policies(true);
+    compete(false); compete(true); standby_drain(); full_list();
     capacity();
     let l = net::listen_tcp("127.0.0.1", 0); assert(l > 0); defer net::close(l);
     for mode in 4 { transfer(l, mode); }
@@ -74,4 +78,118 @@ fn capacity() {
     assert(rpc_balance::merge_event(d, 10, event_data("ADDED", 0, 9, 1)) == 0 && d.count == 701);
     assert(rpc_balance::merge_event(d, 11, event_data("DELETED", 0, 0, 0)) == 2 && d.count == 701 && d.sequence == 10);
     assert(rpc_balance::select_member(d, false, peer) == 0 && peer.host[..] == "10.4.1.1");
+}
+fn local(l: i64) -> rpc_balance::Address {
+    return rpc_balance::Address { "127.0.0.1", net::local_port(l) };
+}
+fn open_channel(p: rpc_balance::Supervisor&, l: i64) -> i64, i64 {
+    let rc, token = rpc_balance::dial(p, 0, 1000);
+    assert(rc == 0 && token > 0);
+    let peer = net::accept(l, 1000);
+    assert(peer > 0 && net::set_timeout(peer, 1000, 1000));
+    let fd = rpc_balance::socket_for(p, token);
+    assert(fd > 0 && net::write_all(fd, "k3s"));
+    var msg = str("");
+    while msg.len < 3 { assert(net::read(peer, msg, 3) > 0); }
+    assert(msg[..] == "k3s");
+    return token, peer;
+}
+fn supervisor() {
+    var p = rpc_balance::Supervisor { .. };
+    let l = net::listen_tcp("127.0.0.1", 0); assert(l > 0); defer net::close(l);
+    let bad = net::listen_tcp("127.0.0.1", 0); assert(bad > 0);
+    let a = local(l); let b = local(bad); net::close(bad);
+    let none = rpc_balance::Address { .. };
+    let members = [b, b, a];
+    assert(rpc_balance::configure(p, members[..2], a));
+    let stop, send = pair(l); defer net::close(stop); defer net::close(send);
+    assert(net::write_all(send, "stop") && net::poll_read(stop, 1000) > 0);
+    let cancelled, zero = rpc_balance::dial(p, stop, 1000);
+    assert(cancelled == 4 && zero == 0 && p.servers[0].state == 3);
+    let token, peer = open_channel(p, l); defer net::close(peer);
+    assert(p.servers[0].state == 1 && p.servers[1].state == 2 && p.servers[2].id == 0);
+    let old = p.servers[1].id;
+    let broken = [rpc_balance::Address { "bad host", 443 }];
+    assert(!rpc_balance::configure(p, broken, none) && p.servers[1].id == old);
+    assert(rpc_balance::configure(p, members, a));
+    assert(!rpc_balance::health(p, old, 2) && p.servers[1].state == 3);
+    let id = p.servers[1].id;
+    assert(rpc_balance::health(p, id, 2) && rpc_balance::health(p, id, 1) && p.servers[1].state == 4);
+    assert(rpc_balance::health(p, id, 2) && p.servers[1].state == 7);
+    assert(rpc_balance::configure(p, members[..2], a) && p.servers[1].state == 2);
+    check(peer, ""); assert(rpc_balance::socket_for(p, token) < 0);
+    let newer, peer2 = open_channel(p, l); defer net::close(peer2);
+    assert(!rpc_balance::release(p, token) && rpc_balance::socket_for(p, newer) > 0);
+    assert(rpc_balance::configure(p, members[..2], none)); check(peer2, "");
+    let failed, empty = rpc_balance::dial(p, 0, 500); assert(failed == 6 && empty == 0);
+    rpc_balance::shutdown(p);
+    let missing, blank = rpc_balance::dial(p, 0, 1000); assert(missing == 3 && blank == 0);
+}
+fn policies(weighted: bool) {
+    let a = net::listen_tcp("127.0.0.1", 0); let b = net::listen_tcp("127.0.0.1", 0);
+    assert(a > 0 && b > 0); defer net::close(a); defer net::close(b);
+    var p = rpc_balance::Supervisor { .. }; p.weighted = weighted;
+    let x = local(a); let y = local(b); let members = [x, y];
+    let fallback = rpc_balance::Address { .. }; assert(rpc_balance::configure(p, members, fallback));
+    let first = p.servers[0].id; let second = p.servers[1].id;
+    let t1, c1 = open_channel(p, a); defer net::close(c1);
+    assert(rpc_balance::health(p, second, 2) && rpc_balance::health(p, second, 2));
+    let t2, c2 = open_channel(p, b); defer net::close(c2);
+    assert(p.servers[1].state == 7 && p.servers[1].connections == 1);
+    assert((rpc_balance::socket_for(p, t1) > 0) == weighted);
+    let want = if weighted { 7 } else { 6 }; assert(rpc_balance::health(p, first, 2) && p.servers[0].state == want);
+    assert(rpc_balance::health(p, second, 1) && p.servers[1].state == 1);
+    check(c2, ""); assert(!rpc_balance::release(p, t2));
+    assert(rpc_balance::release(p, t1) == weighted); check(c1, "");
+    let t3, c3 = open_channel(p, a); defer net::close(c3);
+    assert(p.servers[0].state == 7 && p.servers[0].connections == 1);
+    rpc_balance::shutdown(p); check(c3, ""); assert(!rpc_balance::release(p, t3));
+}
+// Start with two live backends, then ask first policy to break the tie.
+fn compete(more: bool) {
+    let a = net::listen_tcp("127.0.0.1", 0); let b = net::listen_tcp("127.0.0.1", 0);
+    assert(a > 0 && b > 0); defer net::close(a); defer net::close(b);
+    var p = rpc_balance::Supervisor { .. }; p.weighted = true;
+    let x = local(a); let y = local(b); let members = [x, y]; let none = rpc_balance::Address { .. };
+    assert(rpc_balance::configure(p, members, none));
+    let first = p.servers[0].id; let second = p.servers[1].id;
+    let t1, c1 = open_channel(p, a); defer net::close(c1);
+    assert(rpc_balance::health(p, second, 2) && rpc_balance::health(p, second, 2));
+    let t2, c2 = open_channel(p, b); defer net::close(c2);
+    if more {
+        let extra, c3 = open_channel(p, b); net::close(c3);
+        assert(rpc_balance::socket_for(p, extra) > 0 && p.servers[1].connections == 2);
+    }
+    p.weighted = false;
+    assert(rpc_balance::health(p, first, 2));
+    assert((rpc_balance::socket_for(p, t1) < 0) == more && (rpc_balance::socket_for(p, t2) > 0) == more);
+    if more { assert(p.servers[0].state == 6 && p.servers[1].state == 7); check(c1, ""); }
+    else { assert(p.servers[0].state == 7 && p.servers[1].state == 6); check(c2, ""); }
+    rpc_balance::shutdown(p);
+    if more { check(c2, ""); } else { check(c1, ""); }
+}
+fn standby_drain() {
+    let a = net::listen_tcp("127.0.0.1", 0); let b = net::listen_tcp("127.0.0.1", 0);
+    assert(a > 0 && b > 0); defer net::close(a); defer net::close(b);
+    var p = rpc_balance::Supervisor { .. }; p.weighted = true;
+    let fallback = local(a); let x = local(b); let members = [x];
+    assert(rpc_balance::configure(p, members[..0], fallback));
+    let t1, c1 = open_channel(p, a); defer net::close(c1);
+    assert(rpc_balance::configure(p, members, fallback));
+    let t2, c2 = open_channel(p, b); defer net::close(c2);
+    assert(rpc_balance::health(p, p.servers[1].id, 2));
+    check(c1, ""); assert(!rpc_balance::release(p, t1) && rpc_balance::release(p, t2)); check(c2, "");
+    rpc_balance::shutdown(p);
+}
+fn full_list() {
+    var p = rpc_balance::Supervisor { .. };
+    let fallback = rpc_balance::Address { "localhost", 6443 };
+    var members: rpc_balance::Address[65] = [fallback; 65];
+    for i in 65 { members[i].port = 10000 + i; }
+    assert(rpc_balance::configure(p, members[..64], fallback));
+    let last = p.servers[64].id;
+    assert(last > 0 && !rpc_balance::configure(p, members, fallback) && p.servers[64].id == last);
+    assert(rpc_balance::configure(p, members[1..], fallback));
+    assert(rpc_balance::server_slot(p, members[0]) < 0 && rpc_balance::server_slot(p, members[64]) == 0);
+    rpc_balance::shutdown(p);
 }

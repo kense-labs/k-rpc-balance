@@ -79,6 +79,15 @@ fn main() {
     for prior in 2 { for op in 4 { for issue in 9 {
         binding_law(index, prior, op, issue); index += 1;
     } } }
+    for state in 8 { for event in 4 { for count in 2 { for t in 3 {
+        transition_law(index, state, event, count, t); index += 1;
+    } } } }
+    for policy in 2 { for left in 8 { for right in 8 { for seed in 4 {
+        order_law(index, policy, left, right, seed); index += 1;
+    } } } }
+    for a in 4 { for b in 4 { for c in 4 { for d in 4 {
+        membership_law(index, a, b, c, d); index += 1;
+    } } } }
 }
 fn record(op: const u8[:], name: const u8[:], uid: const u8[:], ip: i64, port: i64, ready: bool) -> u8[>..] {
     return str("{\"type\":\"", op, "\",\"object\":{\"apiVersion\":\"discovery.k8s.io/v1\",\"kind\":\"EndpointSlice\",\"addressType\":\"IPv4\",\"metadata\":{\"name\":\"", name, "\",\"namespace\":\"ns\",\"uid\":\"", uid, "\",\"resourceVersion\":\"v\",\"labels\":{\"kubernetes.io/service-name\":\"svc\"}},\"ports\":[{\"name\":\"http\",\"protocol\":\"TCP\",\"port\":", port, "}],\"endpoints\":[{\"addresses\":[\"10.0.0.", ip, "\"],\"conditions\":{\"ready\":", if ready { "true" } else { "false" }, "}}]}}");
@@ -104,4 +113,67 @@ fn binding_law(index: i64, prior: i64, op: i64, issue: i64) {
     else if drop || prior == 0 { post = post && b.version.len == 0 && b.uid.len == 0 && b.address.len == 0 && b.port == 0; }
     else { post = post && b.version[..] == "old" && b.uid[..] == "a" && b.address[..] == "10.43.0.20" && b.port == 80; }
     law(index, want, ok, post);
+}
+// Independent decision tables indexed by the numeric health gauge.
+fn transition_law(index: i64, state: i64, event: i64, count: i64, t: i64) {
+    let poll_fail = [0, 1, 2, 3, 4, 1, 1, 1];
+    let dial_fail = [0, 1, 2, 1, 1, 1, 1, 1];
+    let poll_ok = [0, 4, 2, 4, 6, 5, 6, 7];
+    let dial_ok = [0, 4, 2, 4, 4, 7, 7, 7];
+    var want = poll_fail[state];
+    if event == 1 { want = dial_fail[state]; }
+    if event == 2 {
+        want = poll_ok[state];
+        if state == 4 && count == 1 { want = 7; }
+        if state == 6 && t == 2 { want = 5; }
+    }
+    if event == 3 { want = dial_ok[state]; }
+    let got = rpc_balance::transition(state, event % 2 == 1, event >= 2, count, 59999999999 + t);
+    law(index, want != state, got != state, want == got);
+}
+fn order_law(index: i64, policy: i64, left: i64, right: i64, seed: i64) {
+    var p = rpc_balance::Supervisor { .. };
+    p.weighted = policy == 1;
+    p.servers[0].state = left; p.servers[1].state = right;
+    p.servers[1].connections = seed % 2;
+    var order: i64[65] = [-1; 65]; var random = rng { seed as u64 };
+    let n = rpc_balance::dial_order(p, order, random);
+    var want = 0; if left > 0 { want += 1; } if right > 0 { want += 1; }
+    var first = if right > left || (right == left && seed % 2 == 1) { 1 } else { 0 };
+    if policy == 1 && left >= 5 && right >= 5 {
+        let weights = [0, 0, 0, 0, 0, 1, 2, 1];
+        var sample = rng { seed as u64 };
+        let ticket = rand_int(sample, weights[left] + weights[right]);
+        let threshold = if first == 0 { weights[left] } else { weights[right] };
+        if ticket >= threshold { first = 1 - first; }
+    }
+    let post = n == want && order[n] == -1 && (n == 0 || order[0] == first) && (n < 2 || order[1] == 1 - first);
+    law(index, want > 0, n > 0, post);
+}
+fn membership_law(index: i64, a: i64, b: i64, c: i64, d: i64) {
+    let x = rpc_balance::Address { "node.local", 6443 };
+    let y = rpc_balance::Address { "::1", 6444 };
+    let none = rpc_balance::Address { .. };
+    let bad = rpc_balance::Address { "bad host", 0 };
+    let fallback = [none, x, y, bad];
+    let all = [x, y, x];
+    var p = rpc_balance::Supervisor { .. };
+    let before = rpc_balance::configure(p, all[..a], fallback[b]);
+    let old = p.serial;
+    let got = rpc_balance::configure(p, all[..c], fallback[d]);
+    var members = c; var def = d;
+    if d == 3 { members = a; def = b; if b == 3 { members = 0; def = 0; } }
+    var post = before == (b != 3) && (got || old == p.serial);
+    var expected = 0;
+    for i in 2 {
+        let slot = rpc_balance::server_slot(p, all[i]);
+        if members > i || def == i + 1 {
+            expected += 1;
+            let state = if members > i { 3 } else { 2 };
+            post = post && slot >= 0 && p.servers[slot].state == state && p.servers[slot].fallback == (def == i + 1);
+        } else { post = post && slot == -1; }
+    }
+    var actual = 0;
+    for i in 65 { if p.servers[i].id != 0 { actual += 1; } }
+    law(index, d != 3, got, post && actual == expected);
 }

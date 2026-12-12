@@ -18,6 +18,7 @@ fn balance_diagnostic(code: i64) -> const u8[:] {
     if code == 3 { return "no ready peers"; }
     if code == 4 { return "cancelled"; }
     if code == 5 { return "deadline exceeded"; }
+    if code == 7 { return "connection capacity exhausted"; }
     return "transport failure";
 }
 fn valid(ip: const u8[:]) -> bool {
@@ -260,4 +261,219 @@ fn tcp_port(p: const balance_val::Pool&, root: i64, name: const u8[:], out: i64&
     }
     if port == 0 { return 2; }
     out = port; return 0;
+}
+
+// Local supervisor balancer. A single event loop owns the list and its sockets.
+let FAILED:     i64 = 1;
+let STANDBY:    i64 = 2;
+let UNCHECKED:  i64 = 3;
+let RECOVERING: i64 = 4;
+let HEALTHY:    i64 = 5;
+let PREFERRED:  i64 = 6;
+let ACTIVE:     i64 = 7;
+
+struct Address { host: u8[..253] = "", port: i64 = 0 }
+struct Server {
+    addr:  Address = Address { .. }, id: i64 = 0, fallback: bool = false,
+    state: i64     = 0, changed: i64 = 0, connections: i64 = 0,
+}
+struct Channel { id: i64 = 0, server: i64 = 0, fd: i64 = 0 }
+struct Supervisor {
+    servers:  Server[65]   = [Server { .. }; 65],
+    channels: Channel[256] = [Channel { .. }; 256],
+    serial:   i64          = 0, weighted: bool = false,
+}
+fn address_ok(a: const Address&) -> bool {
+    if a.port < 1 || a.port > 65535 || a.host.len == 0 { return false; }
+    var bytes: u8[16] = [0; 16];
+    if balance_ip::parse(a.host, bytes) != 0 { return true; }
+    var numeric = true;
+    for part in split(a.host, '.') {
+        if part.len == 0 || part.len > 63 || part[0] == '-' || part[part.len - 1] == '-' { return false; }
+        for c in part {
+            if c >= '0' && c <= '9' { continue; }
+            if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '-') { return false; }
+            numeric = false;
+        }
+    }
+    return !numeric && !ends_with(a.host, ".");
+}
+fn same_address(a: const Address&, b: const Address&) -> bool {
+    return a.port == b.port && a.host[..] == b.host[..];
+}
+fn server_slot(p: const Supervisor&, a: const Address&) -> i64 {
+    for i in 65 { if p.servers[i].id > 0 && same_address(p.servers[i].addr, a) { return i; } }
+    return -1;
+}
+fn drain(p: Supervisor&, i: i64) {
+    let id = p.servers[i].id;
+    if id == 0 { return; }
+    for j in 256 {
+        if p.channels[j].server == id {
+            net::close(p.channels[j].fd);
+            p.channels[j] = Channel { .. };
+        }
+    }
+    p.servers[i].connections = 0;
+}
+fn shutdown(p: Supervisor&) {
+    for i in 65 { drain(p, i); p.servers[i] = Server { .. }; }
+}
+fn listed(a: const Address&, members: const Address[:]) -> bool {
+    for i in members.len { if same_address(a, members[i]) { return true; } }
+    return false;
+}
+// Validate the entire snapshot before detaching a single connection.
+fn configure(p: Supervisor&, members: const Address[:], fallback: const Address&) -> bool {
+    let has = fallback.port != 0 || fallback.host.len != 0;
+    if members.len > 64 || (has && !address_ok(fallback)) || p.serial > 9223372036854775742 { return false; }
+    for i in members.len { if !address_ok(members[i]) { return false; } }
+    let now = clock_ns();
+    for i in 65 {
+        if p.servers[i].id == 0 { continue; }
+        let present = listed(p.servers[i].addr, members);
+        let keep = has && same_address(p.servers[i].addr, fallback);
+        p.servers[i].fallback = keep;
+        if !present && !keep {
+            drain(p, i); p.servers[i] = Server { .. };
+        } else if present == (p.servers[i].state == STANDBY) {
+            if !present { drain(p, i); }
+            p.serial += 1;
+            for j in 256 { if p.channels[j].server == p.servers[i].id { p.channels[j].server = p.serial; } }
+            p.servers[i].id = p.serial;
+            p.servers[i].state = if present { UNCHECKED } else { STANDBY };
+            p.servers[i].changed = now;
+        }
+    }
+    for n in members.len + 1 {
+        var a = fallback;
+        if n < members.len { a = members[n]; } else if !has { break; }
+        if server_slot(p, a) >= 0 { continue; }
+        for i in 65 {
+            if p.servers[i].id != 0 { continue; }
+            p.serial += 1;
+            p.servers[i] = Server { a, p.serial, same_address(a, fallback), if n == members.len { STANDBY } else { UNCHECKED }, now, 0 };
+            break;
+        }
+    }
+    return true;
+}
+fn transition(state: i64, dial: bool, ok: bool, count: i64, age_ns: i64) -> i64 {
+    if !ok {
+        if state >= HEALTHY || (dial && (state == UNCHECKED || state == RECOVERING)) { return FAILED; }
+    } else if state == FAILED || state == UNCHECKED { return RECOVERING; }
+    else if state == RECOVERING && !dial { return if count > 0 { ACTIVE } else { PREFERRED }; }
+    else if (state == HEALTHY || state == PREFERRED) && dial { return ACTIVE; }
+    else if state == PREFERRED && age_ns > 60000000000 { return HEALTHY; }
+    return state;
+}
+fn record_result(p: Supervisor&, i: i64, dial: bool, ok: bool) {
+    let now = clock_ns();
+    let old = p.servers[i].state;
+    let count = p.servers[i].connections;
+    var next = transition(old, dial, ok, count, now - p.servers[i].changed);
+    if next == old { return; }
+    if next == FAILED && old >= HEALTHY { drain(p, i); }
+    if next == ACTIVE {
+        for j in 65 {
+            let other = p.servers[j].state;
+            if i == j || other == 0 || (p.weighted && other >= RECOVERING) { continue; }
+            if other == ACTIVE {
+                if p.servers[j].connections > count {
+                    next = PREFERRED; drain(p, i);
+                } else {
+                    p.servers[j].state = PREFERRED; drain(p, j);
+                }
+            } else if other != UNCHECKED && other != PREFERRED { drain(p, j); }
+        }
+    }
+    p.servers[i].state = next; p.servers[i].changed = now;
+}
+// Unknown, failed and successful poll results use 0, 1 and 2 respectively.
+fn health(p: Supervisor&, id: i64, result: i64) -> bool {
+    if id <= 0 || result < 0 || result > 2 { return false; }
+    for i in 65 {
+        if p.servers[i].id == id {
+            if result > 0 { record_result(p, i, false, result == 2); }
+            return true;
+        }
+    }
+    return false;
+}
+fn weight(state: i64) -> i64 { return if state == PREFERRED { 2 } else { 1 }; }
+fn dial_order(p: const Supervisor&, order: i64[:], random: rng&) -> i64 {
+    if order.len < 65 { return -1; }
+    var n = 0; var total = 0; var healthy = 0;
+    for i in 65 {
+        let state = p.servers[i].state;
+        if state == 0 { continue; }
+        if state >= HEALTHY { total += weight(state); healthy += 1; }
+        var j = n;
+        while j > 0 {
+            let k = order[j - 1];
+            if p.servers[k].state > state || (p.servers[k].state == state && p.servers[k].connections >= p.servers[i].connections) { break; }
+            order[j] = k; j -= 1;
+        }
+        order[j] = i; n += 1;
+    }
+    if p.weighted {
+        for i in healthy {
+            var ticket = rand_int(random, total);
+            var j = i;
+            while ticket >= weight(p.servers[order[j]].state) {
+                ticket -= weight(p.servers[order[j]].state); j += 1;
+            }
+            let tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+            total -= weight(p.servers[order[i]].state);
+        }
+    }
+    return n;
+}
+fn socket_for(p: const Supervisor&, token: i64) -> i64 {
+    if token > 0 { for i in 256 { if p.channels[i].id == token { return p.channels[i].fd; } } }
+    return -1;
+}
+fn release(p: Supervisor&, token: i64) -> bool {
+    if token <= 0 { return false; }
+    for j in 256 {
+        if p.channels[j].id != token { continue; }
+        for i in 65 {
+            if p.servers[i].id == p.channels[j].server { p.servers[i].connections -= 1; break; }
+        }
+        net::close(p.channels[j].fd); p.channels[j] = Channel { .. };
+        return true;
+    }
+    return false;
+}
+fn interrupted(cancel: i64, until: i64) -> i64 {
+    if cancel > 0 && net::poll_read(cancel, 0) != 0 { return 4; }
+    if clock_ns() >= until { return 5; }
+    return 0;
+}
+// Attempt each candidate at most once under a shared monotonic deadline.
+fn dial(p: Supervisor&, cancel: i64, ms: i64) -> i64, i64 {
+    if cancel < 0 || ms < 1 || ms > 60000 || p.serial == 9223372036854775807 { return 1, 0; }
+    let until = clock_ns() + ms * 1000000;
+    var slot = -1;
+    for j in 256 { if p.channels[j].id == 0 { slot = j; break; } }
+    if slot < 0 { return 7, 0; }
+    var order: i64[65] = [0; 65]; var random = rng { random_seed() };
+    let n = dial_order(p, order, random);
+    if n == 0 { return 3, 0; }
+    for k in n {
+        let before = interrupted(cancel, until); if before != 0 { return before, 0; }
+        let i = order[k];
+        let left = (until - clock_ns() + 999999) / 1000000;
+        if left <= 0 { return 5, 0; }
+        let fd = net::connect_tcp(p.servers[i].addr.host, p.servers[i].addr.port as i32, left as i32);
+        let after = interrupted(cancel, until);
+        if after != 0 { if fd > 0 { net::close(fd); } return after, 0; }
+        if fd <= 0 { record_result(p, i, true, false); continue; }
+        p.serial += 1;
+        p.channels[slot] = Channel { p.serial, p.servers[i].id, fd };
+        p.servers[i].connections += 1;
+        record_result(p, i, true, true);
+        if p.channels[slot].id != 0 { return 0, p.serial; }
+    }
+    return 6, 0;
 }
