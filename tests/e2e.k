@@ -40,5 +40,14 @@ fn main() {
     assert(rpc_balance::choose_peer(p, true, peer) == 4 && peer.host[..] == "10.1.0.1");
     assert(rpc_balance::choose_peer(p, false, peer) == 0 && peer.host[..] == "10.1.0.2");
     assert(rpc_balance::replace_slice(p, str(prefix, "2", suffix, "]}")) == 0 && rpc_balance::choose_peer(p, false, peer) == 3);
+    var stream = rpc_balance::Pool { "ns", "api", "web", .. };
+    let add = str("{\"type\":\"ADDED\",\"object\":", data, "}");
+    let drop = str("{\"type\":\"DELETED\",\"object\":", data, "}");
+    assert(rpc_balance::apply_event(stream, drop) == 2);
+    assert(rpc_balance::apply_event(stream, add) == 0 && stream.count == 2);
+    assert(rpc_balance::apply_event(stream, add) == 2 && stream.count == 2);
+    assert(rpc_balance::apply_event(stream, drop) == 0 && stream.count == 0);
+    assert(rpc_balance::choose_peer(stream, false, peer) == 3);
+    assert(rpc_balance::apply_event(stream, add) == 0 && stream.count == 2);
     assert(rpc_balance::balance_diagnostic(4) == "cancelled"); print("E2E OK");
 }

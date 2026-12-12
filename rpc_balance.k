@@ -30,11 +30,29 @@ fn replace_slice(pool: Pool&, raw: const u8[:]) -> i64 {
     if pool.space.len == 0 || pool.service.len == 0 || pool.port_name.len == 0 || raw.len > 1048576 { return 1; }
     var p = balance_val::Pool { .. }; let root, err = balance_val::parse_json(p, raw);
     if root < 0 || err.len > 0 { return 1; }
+    return apply_object(pool, p, root, "SNAPSHOT");
+}
+// One ordered, service-filtered watch. The caller restarts from a snapshot
+// after disconnect and handles bookmarks and API errors separately.
+fn apply_event(pool: Pool&, line: const u8[:]) -> i64 {
+    if line.len > 1048576 { return 1; }
+    var p = balance_val::Pool { .. }; let root, err = balance_val::parse_json(p, line);
+    if root < 0 || err.len > 0 { return 1; }
+    let event = balance_val::obj_get_str(p, root, "type");
+    if event != "ADDED" && event != "MODIFIED" && event != "DELETED" { return 1; }
+    if (event == "ADDED") != (pool.uid.len == 0) { return 2; }
+    return apply_object(pool, p, balance_val::obj_get(p, root, "object"), event);
+}
+fn apply_object(pool: Pool&, p: const balance_val::Pool&, root: i64, event: const u8[:]) -> i64 {
+    if pool.space.len == 0 || pool.service.len == 0 || pool.port_name.len == 0 { return 1; }
     if balance_val::obj_get_str(p, root, "apiVersion") != "discovery.k8s.io/v1" || balance_val::obj_get_str(p, root, "kind") != "EndpointSlice" || balance_val::obj_get_str(p, root, "addressType") != "IPv4" { return 1; }
     let m = balance_val::obj_get(p, root, "metadata"); let labels = balance_val::obj_get(p, m, "labels");
     let uid = balance_val::obj_get_str(p, m, "uid"); let rv = balance_val::obj_get_str(p, m, "resourceVersion");
     if uid.len == 0 || uid.len > 128 || rv.len == 0 || rv.len > 255 { return 1; }
     if balance_val::obj_get_str(p, m, "namespace") != pool.space[..] || balance_val::obj_get_str(p, labels, "kubernetes.io/service-name") != pool.service[..] || (pool.uid.len > 0 && pool.uid[..] != uid) { return 2; }
+    if event == "DELETED" {
+        pool = Pool { pool.space, pool.service, pool.port_name, .. }; return 0;
+    }
     let ports = balance_val::obj_get(p, root, "ports"); var port = 0;
     for i in balance_val::arr_len(p, ports) {
         let entry = balance_val::arr_get(p, ports, i);

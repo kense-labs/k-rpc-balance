@@ -38,4 +38,17 @@ fn main() {
         }
         law(index, fault == 0, rc == 0, post); index += 1;
     } } } }
+
+    let ops = ["ADDED", "MODIFIED", "DELETED", "INVALID"];
+    for prior in 2 { for op in 4 { for kind in 4 {
+        var state = rpc_balance::Pool { "ns", "svc", "http", .. };
+        if prior == 1 { state.uid = "id"; state.version = "old"; state.count = 1; state.peers[0] = rpc_balance::Peer { "10.0.0.4", 80 }; }
+        let line = str("{\"type\":\"", ops[op], "\",\"object\":{\"apiVersion\":\"discovery.k8s.io/v1\",\"kind\":\"EndpointSlice\",\"addressType\":\"IPv4\",\"metadata\":{\"namespace\":\"", if kind == 2 { "bad" } else { "ns" }, "\",\"uid\":\"", if kind == 1 { "alt" } else { "id" }, "\",\"resourceVersion\":\"new\",\"labels\":{\"kubernetes.io/service-name\":\"", if kind == 3 { "bad" } else { "svc" }, "\"}},\"ports\":[{\"name\":\"http\",\"protocol\":\"TCP\",\"port\":80}],\"endpoints\":[]}}");
+        let ok = rpc_balance::apply_event(state, line) == 0;
+        let want = (prior == 0 && op == 0 && kind < 2) || (prior == 1 && (op == 1 || op == 2) && kind == 0);
+        let expected = if want { 0 } else { prior };
+        let uid = if want { if op == 2 { "" } else if kind == 1 { "alt" } else { "id" } } else if prior == 1 { "id" } else { "" };
+        let version = if want { if op == 2 { "" } else { "new" } } else if prior == 1 { "old" } else { "" };
+        law(index, want, ok, state.count == expected && state.uid[..] == uid && state.version[..] == version && state.service[..] == "svc" && (expected == 0 || state.peers[0].host[..] == "10.0.0.4")); index += 1;
+    } } }
 }
