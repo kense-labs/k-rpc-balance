@@ -42,3 +42,11 @@ balance_diagnostic(error) -> Diagnostic
 - start_cached 在已停止的 Agent 上启动。以一个 Supervisor 文件恢复，独立 API 池从相同主机和指定 API 端口派生。独立端口模式要求缓存成员使用 Supervisor 的默认端口。返回值同 update_config。缓存不恢复健康状态或令牌。
 - tick_cached 使用与启动时相同的路径和协议，0 无写入，1 写入完成，-1 时间、协议或调度错误，-2 已应用但存盘失败。-2 时保留 dirty 标记，下次调用重试最新生效列表。停止前调用方须自行处理未成功的写入。
 - 由一个写入者在已存在的可信父目录内使用固定路径，拒绝符号链接目标。通过 K 标准库 write_file_atomic 替换普通文件。未提供多写入者协调、父目录竞争防护或断电持久性保证。
+
+## K3s Agent 本地 TCP 监听
+
+open_local(front, ipv6, port, capacity) 只在 127.0.0.1 或 ::1 监听，端口 0 请求动态分配并写入 front.port。容量为 1 至 256，默认 256。每个 LocalProxy 固定与一个 Supervisor 配合，可使用 Agent.supervisor 或 Agent.api。应在同一事件循环内调用 tick、poll_local 和配置更新，关闭时先 close_local，再 stop_agent。
+
+poll_local(front, pool, cancel, dial_ms) 先为各存量连接的两个方向分别执行一次非阻塞读或写，再尝试接收一个新客户端。每方向最多暂存 16384 字节，保留部分写入后的剩余数据。读到 EOF 后通知另一端写半关闭，反向传输继续。每轮通过连接令牌重新获取后端，地址移除或健康降级撤销令牌后关闭对应客户端。已有会话不改绑后端。容量不足时关闭新接入的连接。返回 0 表示本轮完成，1 参数错误，3 无目标，4 取消并关闭监听，5 拨号超时，6 监听或拨号失败，7 容量已满。错误计数 errors 是 aborted 中的传输错误子集。取消句柄传 0 表示禁用，正数应使用独立套接字。
+
+dial 增加可选监听端口和地址族以跳过指向自身的候选。识别同端口本地地址、通配地址和 localhost，其他 DNS 别名由配置方排除。拨号超时 1 至 60000 毫秒，所有候选共享。拨号期间单线程暂缓已有连接的调度。未设置转发总时限，不解析 TLS 内容，未实现 TCP 保活调优、SNI 分流或 PROXY 协议。
