@@ -28,6 +28,7 @@ fn transfer(l: i64, mode: i64) {
     assert(rpc_balance::relay(b, c, stop, 1000) == 0); check(d, messages); check(a, "reply\0ok");
 }
 fn main() {
+    route_test();
     local_checks(false); local_checks(true);
     cache_cycle();
     agent_sync(); agent_capacity();
@@ -370,4 +371,21 @@ fn local_checks(ipv6: bool) {
 fn pair_for(host: const u8[:], listener: i64) -> i64, i64 {
     let client = connect_local(host, net::local_port(listener));
     let peer = net::accept(listener, 1000); assert(peer > 0); return client, peer;
+}
+fn route_test() {
+    let listener = net::listen_tcp("127.0.0.1", 0); assert(listener > 0); defer net::close(listener);
+    let port = net::local_port(listener);
+    var a = rpc_balance::Agent { .. };
+    let url = "https://server.test";
+    assert(rpc_balance::select_agent_route(a, url, true, "", str("127.0.0.1:", port), ""));
+    let fallback = rpc_balance::Address { "127.0.0.1", 9345 };
+    assert(rpc_balance::start_agent(a, fallback, 6443, 0));
+    let looped, empty = rpc_balance::dial(a.api, 0, 1000, port);
+    assert(looped == 3 && empty == 0 && net::poll_read(listener, 0) == 0);
+    let timeout, token = rpc_balance::dial(a.supervisor, 0, 50);
+    assert(timeout == 5 && token == 0 && net::poll_read(listener, 1000) > 0);
+    let fd = net::accept(listener, 0); assert(fd > 0 && net::set_timeout(fd, 1000, 1000)); defer net::close(fd);
+    check(fd, "CONNECT 127.0.0.1:9345 HTTP/1.1\r\nHost: 127.0.0.1:9345\r\n\r\n");
+    for c in a.supervisor.channels { assert(c.id == 0); }
+    rpc_balance::stop_agent(a);
 }

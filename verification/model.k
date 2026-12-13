@@ -114,6 +114,9 @@ fn main() {
             law(index, want, rpc_balance::self_address(target, 6444, family == 1), !rpc_balance::self_address(target, 0, family == 1)); index += 1;
         } }
     }
+    for prior in 2 { for running in 2 { for enable in 2 { for skip in 2 { for kind in 6 {
+        route_law(index, prior, running, enable, skip, kind); index += 1;
+    } } } } }
 }
 fn record(op: const u8[:], name: const u8[:], uid: const u8[:], ip: i64, port: i64, ready: bool) -> u8[>..] {
     return str("{\"type\":\"", op, "\",\"object\":{\"apiVersion\":\"discovery.k8s.io/v1\",\"kind\":\"EndpointSlice\",\"addressType\":\"IPv4\",\"metadata\":{\"name\":\"", name, "\",\"namespace\":\"ns\",\"uid\":\"", uid, "\",\"resourceVersion\":\"v\",\"labels\":{\"kubernetes.io/service-name\":\"svc\"}},\"ports\":[{\"name\":\"http\",\"protocol\":\"TCP\",\"port\":", port, "}],\"endpoints\":[{\"addresses\":[\"10.0.0.", ip, "\"],\"conditions\":{\"ready\":", if ready { "true" } else { "false" }, "}}]}}");
@@ -299,4 +302,24 @@ fn cache_law(index: i64, mode: i64, host: i64, change: i64, issue: i64) {
         else { post = result.count == 64; for j in 64 { post = post && result.members[j].host[..] == "n" && result.members[j].port == j + 1; } }
     }
     law(index, expected, valid, post);
+}
+fn route_law(index: i64, prior: i64, running: i64, enable: i64, skip: i64, kind: i64) {
+    let choices = ["", "http://Proxy:8888", "https://secure:443", "socks5://other", "bad endpoint", "[::1]:3128"];
+    var a = rpc_balance::Agent { .. };
+    let url = "https://api.test:6443";
+    if prior == 1 { assert(rpc_balance::select_agent_route(a, url, true, "", "old:8080", "")); }
+    let fallback = rpc_balance::Address { "server", 9345 };
+    if running == 1 { assert(rpc_balance::start_agent(a, fallback, 6443, 0)); }
+    let got = rpc_balance::select_agent_route(a, url, enable == 1, "", choices[kind], if skip == 1 { ".test" } else { "" });
+    let direct = enable == 0 || skip == 1 || kind == 0;
+    let want = running == 0 && (direct || kind == 1 || kind == 5);
+    var expect = rpc_balance::Address { .. };
+    if !want && prior == 1 { expect = rpc_balance::Address { "old", 8080 }; }
+    if want && !direct { expect = if kind == 1 { rpc_balance::Address { "proxy", 8888 } } else { rpc_balance::Address { "::1", 3128 } }; }
+    if running == 0 { assert(rpc_balance::start_agent(a, fallback, 6443, 0)); }
+    let members = [rpc_balance::Address { "next", 6443 }];
+    assert(rpc_balance::stage_addresses(a, members, 1) && rpc_balance::tick(a, 3000000001));
+    let post = rpc_balance::same_address(a.api.route, expect) && rpc_balance::same_address(a.supervisor.route, expect);
+    rpc_balance::stop_agent(a);
+    law(index, want, got, post && a.api.route.port == 0 && a.supervisor.route.port == 0);
 }
