@@ -55,4 +55,10 @@ dial 增加可选监听端口和地址族以跳过指向自身的候选。识别
 
 在 start_agent 或 start_cached 之前调用 select_agent_route(agent, url, enabled, http, https, exclude) 或 load_agent_route(agent, url)。后者按 K3S_AGENT_HTTP_PROXY_ALLOWED、HTTP_PROXY、HTTPS_PROXY、NO_PROXY 和小写代理变量读取配置。按初始 URL 选择一次，两个池同时生效。调用失败保留原值，启动方应中止启动。运行中拒绝修改，stop_agent 清空配置。不调用时默认直连。
 
-支持无认证 HTTP CONNECT 和 SOCKS5 TCP CONNECT，选中 HTTPS 代理时返回 false。单次 dial 的所有候选共享同一路由和预算，不会在代理失败后改用直连。连接成功后数据流仍需由上层验证目标 TLS。代理地址指向已知本地监听端点时返回 3。取消在同步握手前后生效，系统 DNS 阻塞可能超过预算。缓存只存后端地址，重启时应重新加载代理配置。
+支持无认证 HTTP CONNECT 和 SOCKS5 TCP CONNECT，HTTPS 代理须传入独立信任根。单次 dial 的所有候选共享同一路由和预算，不会在代理失败后改用直连。连接成功后数据流仍需由上层验证目标 TLS。代理地址指向已知本地监听端点时返回 3。取消在同步握手前后生效，系统 DNS 阻塞可能超过预算。缓存只存后端地址，重启时应重新加载代理配置。
+
+## HTTPS 代理
+
+select_agent_route 和 load_agent_route 增加末尾可选参数 ca。HTTPS 代理要求单个 P-256 DER 根证书。配置阶段检查外层标记和 128 至 16384 字节长度，握手验证链、有效期和代理主机名。代理主机支持小写 DNS 名和 IPv4。当前路由与信任根在 start_cached 期间保留，stop_agent 清空，缓存不写入信任根。
+
+通过 poll_local 使用 HTTPS 代理。原始 dial 接口无法表示外层 TLS 状态，遇到 HTTPS 路由返回 1 和空令牌。传输使用 TLS 1.3、X25519、ChaCha20-Poly1305 和 HTTP/1.1 CONNECT，握手与重试共享预算。上行缓存一条至多 16406 字节的密文记录，下行按头部精确读取至多 16645 字节，验签后再转交。遇到裸 EOF 报错。支持完整的单记录会话票据消息并丢弃，不支持恢复和 KeyUpdate。目标 TLS 由本地客户端独立完成。继承实验性 TLS 库的证书和侧信道限制，禁止用于生产。

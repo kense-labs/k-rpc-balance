@@ -45,3 +45,7 @@
 ## SOCKS5 与缓存启动
 
 两池成功安装相同地址和协议，拒绝配置时两者均保持不变。命中旧缓存和重建缓存均保留本次启动选择的代理，文件不含代理地址。停止同时清空协议与地址。主仓库 ecosystem/checks/agent-socks 使用真实 API Server 检验代理拒绝、备用节点和双向 TLS。
+
+## HTTPS 代理与内层双向 TLS
+
+代理和目标使用不同信任根。错误代理根不能发送 CONNECT，受限端口的 403 不得建立转发或回退直连。实际代理与双 API Server 切换测试验证分段写入、TLS 关闭、撤销、重启及相同 Service UID。记录见主仓库 ecosystem/checks/agent-https。
