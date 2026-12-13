@@ -454,7 +454,7 @@ fn interrupted(cancel: i64, until: i64) -> i64 {
     return 0;
 }
 // Attempt each candidate at most once under a shared monotonic deadline.
-fn dial(p: Supervisor&, cancel: i64, ms: i64) -> i64, i64 {
+fn dial(p: Supervisor&, cancel: i64, ms: i64, local_port: i64 = 0, ipv6: bool = false) -> i64, i64 {
     if cancel < 0 || ms < 1 || ms > 60000 || p.serial == 9223372036854775807 { return 1, 0; }
     let until = clock_ns() + ms * 1000000;
     var slot = -1;
@@ -463,9 +463,12 @@ fn dial(p: Supervisor&, cancel: i64, ms: i64) -> i64, i64 {
     var order: i64[65] = [0; 65]; var random = rng { random_seed() };
     let n = dial_order(p, order, random);
     if n == 0 { return 3, 0; }
+    var attempted = false;
     for k in n {
         let before = interrupted(cancel, until); if before != 0 { return before, 0; }
         let i = order[k];
+        if self_address(p.servers[i].addr, local_port, ipv6) { continue; }
+        attempted = true;
         let left = (until - clock_ns() + 999999) / 1000000;
         if left <= 0 { return 5, 0; }
         let fd = net::connect_tcp(p.servers[i].addr.host, p.servers[i].addr.port as i32, left as i32);
@@ -478,7 +481,7 @@ fn dial(p: Supervisor&, cancel: i64, ms: i64) -> i64, i64 {
         record_result(p, i, true, true);
         if p.channels[slot].id != 0 { return 0, p.serial; }
     }
-    return 6, 0;
+    return if attempted { 6 } else { 3 }, 0;
 }
 
 // Agent address reconciliation. The transport owns each session and reports
@@ -749,4 +752,113 @@ fn tick_cached(a: Agent&, now: i64, scheme: const u8[:], path: const u8[:]) -> i
     if !a.dirty { return 0; }
     if !save_config(a.supervisor, scheme, path) { return -2; }
     a.dirty = false; return 1;
+}
+
+// A loopback listener belongs to one supervisor. Re-check the channel token on
+// every pass because membership and health updates can revoke its descriptor.
+struct Pipe { bytes: u8[..16384] = "", offset: i64 = 0, eof: bool = false }
+struct Session { client: i64 = 0, token: i64 = 0, up: Pipe = Pipe { .. }, down: Pipe = Pipe { .. } }
+struct LocalProxy {
+    ipv6:     bool = false,
+    listener: i64  = 0, port: i64 = 0, capacity: i64 = 0, active: i64 = 0,
+    accepted: i64  = 0, rejected: i64 = 0, completed: i64 = 0, aborted: i64 = 0, errors: i64 = 0,
+    sessions: Session[>..],
+}
+fn self_address(addr: const Address&, port: i64, ipv6: bool) -> bool {
+    if port <= 0 || port != addr.port { return false; }
+    var name = str(""); for c in addr.host { name.push(if c >= 65 && c <= 90 { c + 32 } else { c }); }
+    if name == "localhost" { return true; }
+    var ip: u8[16] = [0; 16]; let size = balance_ip::parse(addr.host, ip);
+    if size == 4 { return !ipv6 && ip[1] == 0 && ip[2] == 0 && ((ip[0] == 127 && ip[3] == 1) || (ip[0] == 0 && ip[3] == 0)); }
+    if size != 16 { return false; }
+    for i in 10 { if ip[i] != 0 { return false; } }
+    if ip[10] == 255 && ip[11] == 255 { return !ipv6 && ip[12] == 127 && ip[13] == 0 && ip[14] == 0 && ip[15] == 1; }
+    for i in 10..15 { if ip[i] != 0 { return false; } }
+    return ipv6 && ip[15] <= 1;
+}
+fn open_local(f: LocalProxy&, ipv6: bool, port: i64, capacity: i64 = 256) -> i64 {
+    if f.listener != 0 || f.active != 0 || port < 0 || port > 65535 || capacity < 1 || capacity > 256 { return 1; }
+    let listener = net::listen_tcp(if ipv6 { "::1" } else { "127.0.0.1" }, port as i32);
+    if listener <= 0 { return 6; }
+    let bound = net::local_port(listener);
+    if bound <= 0 { net::close(listener); return 6; }
+    f.ipv6 = ipv6; f.listener = listener; f.port = bound; f.capacity = capacity; f.sessions.clear();
+    f.accepted = 0; f.rejected = 0; f.completed = 0; f.aborted = 0; f.errors = 0;
+    return 0;
+}
+// Commit only the bytes actually written. A blocked write keeps its suffix.
+fn consume(pipe: Pipe&, written: i64) -> bool {
+    if pipe.eof || pipe.offset < 0 || pipe.offset >= pipe.bytes.len || written < 0 || written > pipe.bytes.len - pipe.offset { return false; }
+    pipe.offset += written;
+    if pipe.offset == pipe.bytes.len { pipe.bytes.clear(); pipe.offset = 0; }
+    return true;
+}
+fn pump(src: i64, dst: i64, pipe: Pipe&, reverse_done: bool) -> i64 {
+    if pipe.eof { return 0; }
+    if pipe.bytes.len > 0 {
+        if pipe.offset < 0 || pipe.offset >= pipe.bytes.len { return -1; }
+        let n = net::write_some(dst, pipe.bytes[pipe.offset..]);
+        if !consume(pipe, n) { return -1; }
+        return if n > 0 { 1 } else { 0 };
+    }
+    var data = str("");
+    let n = net::read_some(src, data, 16384);
+    if n == -2 { return 0; }
+    if n < 0 { return -1; }
+    if n == 0 {
+        if !reverse_done && !net::shutdown_write(dst) { return -1; }
+        pipe.eof = true;
+    } else { pipe.bytes.append(data); }
+    return 1;
+}
+fn finish_session(f: LocalProxy&, p: Supervisor&, slot: i64, success: bool) {
+    if slot < 0 || slot >= f.sessions.len || f.sessions[slot].client <= 0 { return; }
+    net::close(f.sessions[slot].client);
+    let _ = release(p, f.sessions[slot].token);
+    f.sessions[slot] = Session { .. }; f.active -= 1;
+    if success { f.completed += 1; } else { f.aborted += 1; }
+}
+fn close_local(f: LocalProxy&, p: Supervisor&) {
+    if f.listener > 0 { net::close(f.listener); }
+    for i in f.sessions.len { finish_session(f, p, i, false); }
+    f.listener = 0; f.port = 0; f.capacity = 0; f.sessions.clear();
+}
+fn service_session(s: Session&, p: const Supervisor&) -> i64 {
+    let backend = socket_for(p, s.token);
+    if backend <= 0 { return -2; }
+    let a = pump(s.client, backend, s.up, s.down.eof);
+    if a < 0 { return -1; }
+    let b = pump(backend, s.client, s.down, s.up.eof);
+    if b < 0 { return -1; }
+    if s.up.eof && s.down.eof { return 2; }
+    return if a + b > 0 { 1 } else { 0 };
+}
+// One cooperative scheduling pass. Existing connections are serviced before
+// admitting at most one new client. The timeout applies only to dialing.
+fn poll_local(f: LocalProxy&, p: Supervisor&, cancel: i64, dial_ms: i64) -> i64 {
+    if f.listener <= 0 || cancel < 0 || cancel == f.listener || dial_ms < 1 || dial_ms > 60000 { return 1; }
+    if cancel > 0 && net::poll_read(cancel, 0) != 0 { close_local(f, p); return 4; }
+    var busy = false;
+    for i in f.sessions.len {
+        if f.sessions[i].client == 0 { continue; }
+        let rc = service_session(f.sessions[i], p);
+        if rc == -1 { f.errors += 1; }
+        if rc != 0 { busy = true; }
+        if rc < 0 || rc == 2 { finish_session(f, p, i, rc == 2); }
+    }
+    let client = net::accept(f.listener, 0);
+    if client < 0 { return 6; }
+    if client == 0 { if !busy { sleep_ms(1); } return 0; }
+    if f.active >= f.capacity { net::close(client); f.rejected += 1; return 7; }
+    let code, token = dial(p, cancel, dial_ms, f.port, f.ipv6);
+    if code != 0 {
+        net::close(client); f.rejected += 1;
+        if code == 4 { close_local(f, p); }
+        return code;
+    }
+    var slot = f.sessions.len;
+    for i in f.sessions.len { if f.sessions[i].client == 0 { slot = i; break; } }
+    let s = Session { client: client, token: token, .. };
+    if slot == f.sessions.len { f.sessions.push(s); } else { f.sessions[slot] = s; }
+    f.active += 1; f.accepted += 1; return 0;
 }

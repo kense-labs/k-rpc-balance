@@ -28,6 +28,7 @@ fn transfer(l: i64, mode: i64) {
     assert(rpc_balance::relay(b, c, stop, 1000) == 0); check(d, messages); check(a, "reply\0ok");
 }
 fn main() {
+    local_checks(false); local_checks(true);
     cache_cycle();
     agent_sync(); agent_capacity();
     supervisor(); policies(false); policies(true);
@@ -305,4 +306,68 @@ fn cache_cycle() {
     rpc_balance::stop_agent(a);
     assert(delete_file(path) && delete_dir(dir));
     assert(rpc_balance::start_cached(a, fallback, 0, 7000000000, "https", path) == -1 && rpc_balance::wake_at(a) == -1);
+}
+fn connect_local(host: const u8[:], port: i64) -> i64 {
+    let fd = net::connect_tcp(host, port as i32, 1000); assert(fd > 0 && net::set_timeout(fd, 1000, 1000)); return fd;
+}
+fn local_checks(ipv6: bool) {
+    let host = if ipv6 { "::1" } else { "127.0.0.1" };
+    var f = rpc_balance::LocalProxy { .. }; var p = rpc_balance::Supervisor { .. };
+    assert(rpc_balance::open_local(f, ipv6, 0, 2) == 0 && f.port > 0);
+    assert(rpc_balance::open_local(f, ipv6, 0) == 1);
+    let addr = rpc_balance::Address { host, f.port };
+    let empty = rpc_balance::Address { .. };
+    let own_addr = [addr];
+    assert(rpc_balance::configure(p, own_addr, empty));
+    let looped = connect_local(host, f.port); defer net::close(looped);
+    assert(net::poll_read(f.listener, 1000) > 0);
+    assert(rpc_balance::poll_local(f, p, 0, 1000) == 3 && f.active == 0);
+    check(looped, "");
+    let backend = net::listen_tcp(host, 0); assert(backend > 0); defer net::close(backend);
+    let members = [rpc_balance::Address { host, net::local_port(backend) }];
+    assert(rpc_balance::configure(p, members, empty));
+    let idle = connect_local(host, f.port); defer net::close(idle);
+    assert(net::poll_read(f.listener, 1000) > 0);
+    assert(rpc_balance::poll_local(f, p, 0, 1000) == 0 && f.active == 1);
+    let peer = net::accept(backend, 1000); assert(peer > 0 && net::set_timeout(peer, 1000, 1000)); defer net::close(peer);
+    let old = f.sessions[0].token;
+    let client = connect_local(host, f.port); defer net::close(client);
+    assert(net::poll_read(f.listener, 1000) > 0);
+    assert(rpc_balance::poll_local(f, p, 0, 1000) == 0 && f.active == 2);
+    let remote = net::accept(backend, 1000); assert(remote > 0 && net::set_timeout(remote, 1000, 1000)); defer net::close(remote);
+    let overflow = connect_local(host, f.port); defer net::close(overflow);
+    assert(net::poll_read(f.listener, 1000) > 0);
+    assert(rpc_balance::poll_local(f, p, 0, 1000) == 7 && f.active == 2 && f.rejected == 2);
+    check(overflow, "");
+    var payload = str(""); for i in 6000 { payload.append("a\0b\xff"); }
+    assert(net::write_all(client, payload) && net::shutdown_write(client));
+    for i in 1000 {
+        assert(rpc_balance::poll_local(f, p, 0, 1000) == 0);
+        if f.sessions[1].up.eof { break; }
+    }
+    assert(f.sessions[1].up.eof && f.active == 2); check(remote, payload);
+    assert(net::write_all(remote, "late\0reply") && net::shutdown_write(remote));
+    for i in 1000 {
+        assert(rpc_balance::poll_local(f, p, 0, 1000) == 0);
+        if f.active == 1 { break; }
+    }
+    assert(f.active == 1 && f.completed == 1); check(client, "late\0reply");
+    assert(rpc_balance::configure(p, members[..0], empty));
+    assert(rpc_balance::poll_local(f, p, 0, 1000) == 0 && f.active == 0 && f.aborted == 1);
+    check(idle, ""); check(peer, "");
+    assert(rpc_balance::configure(p, members, empty));
+    let again = connect_local(host, f.port); defer net::close(again);
+    assert(net::poll_read(f.listener, 1000) > 0);
+    assert(rpc_balance::poll_local(f, p, 0, 1000) == 0 && f.active == 1 && f.sessions[0].token != old && !rpc_balance::release(p, old));
+    let other = net::accept(backend, 1000); assert(other > 0 && net::set_timeout(other, 1000, 1000)); defer net::close(other);
+    let signal, stop = pair_for(host, backend); defer net::close(signal); defer net::close(stop);
+    assert(net::write_all(signal, "C") && net::poll_read(stop, 1000) > 0);
+    assert(rpc_balance::poll_local(f, p, stop, 1000) == 4 && f.active == 0 && f.listener == 0);
+    assert(f.accepted == 3 && f.completed == 1 && f.aborted == 2);
+    check(other, ""); check(again, "");
+    rpc_balance::close_local(f, p); rpc_balance::shutdown(p);
+}
+fn pair_for(host: const u8[:], listener: i64) -> i64, i64 {
+    let client = connect_local(host, net::local_port(listener));
+    let peer = net::accept(listener, 1000); assert(peer > 0); return client, peer;
 }

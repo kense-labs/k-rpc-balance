@@ -97,6 +97,23 @@ fn main() {
     for scheme in 2 { for host in 3 { for change in 4 { for issue in 20 {
         cache_law(index, scheme, host, change, issue); index += 1;
     } } } }
+    for length in 5 { for offset in [-1, 0, 1, 2, 3, 4] { for closed in 2 { for written in [-1, 0, 1, 2, 3, 4, 5] {
+        var buf = rpc_balance::Pipe { offset: offset, eof: closed == 1, .. };
+        let bytes = "ABCD";
+        buf.bytes.append(bytes[..length]);
+        let want = closed == 0 && offset >= 0 && offset < length && written >= 0 && offset + written <= length;
+        let valid = rpc_balance::consume(buf, written);
+        let done = want && offset + written == length;
+        let post = buf.eof == (closed == 1) && buf.offset == (if done { 0 } else if want { offset + written } else { offset }) && buf.bytes[..] == bytes[..if done { 0 } else { length }];
+        law(index, want, valid, post); index += 1;
+    } } } }
+    for host, which in ["127.0.0.1", "0.0.0.0", "::ffff:7f00:1", "::1", "0:0:0:0:0:0:0:1", "::", "localhost", "LOCALHOST", "127.0.0.2", "192.0.2.7", "2001:db8::1", "api.example"] {
+        for family in 2 { for same in 2 {
+            let target = rpc_balance::Address { host, if same == 1 { 6444 } else { 6443 } };
+            let want = same == 1 && ((family == 0 && which < 3) || (family == 1 && which >= 3 && which < 6) || which == 6 || which == 7);
+            law(index, want, rpc_balance::self_address(target, 6444, family == 1), !rpc_balance::self_address(target, 0, family == 1)); index += 1;
+        } }
+    }
 }
 fn record(op: const u8[:], name: const u8[:], uid: const u8[:], ip: i64, port: i64, ready: bool) -> u8[>..] {
     return str("{\"type\":\"", op, "\",\"object\":{\"apiVersion\":\"discovery.k8s.io/v1\",\"kind\":\"EndpointSlice\",\"addressType\":\"IPv4\",\"metadata\":{\"name\":\"", name, "\",\"namespace\":\"ns\",\"uid\":\"", uid, "\",\"resourceVersion\":\"v\",\"labels\":{\"kubernetes.io/service-name\":\"svc\"}},\"ports\":[{\"name\":\"http\",\"protocol\":\"TCP\",\"port\":", port, "}],\"endpoints\":[{\"addresses\":[\"10.0.0.", ip, "\"],\"conditions\":{\"ready\":", if ready { "true" } else { "false" }, "}}]}}");
