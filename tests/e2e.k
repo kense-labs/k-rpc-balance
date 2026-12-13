@@ -28,6 +28,11 @@ fn transfer(l: i64, mode: i64) {
     assert(rpc_balance::relay(b, c, stop, 1000) == 0); check(d, messages); check(a, "reply\0ok");
 }
 fn main() {
+    assert(rpc_balance::proxy_utc(0) == 19700101000000 && rpc_balance::proxy_utc(951782400) == 20000229000000);
+    let ticket = "\x04\0\0\x0e\0\0\0\x01\0\0\0\0\0\0\x01K\0\0";
+    assert(rpc_balance::tickets(ticket) && rpc_balance::tickets(str(ticket, ticket)));
+    for j in ticket.len { assert(!rpc_balance::tickets(ticket[..j])); }
+    assert(!rpc_balance::tickets("\x04\0\0\x0e\0\0\0\x01\0\0\0\0\0\0\0K\0\0"));
     route_test();
     local_checks(false); local_checks(true);
     cache_cycle();

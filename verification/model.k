@@ -117,6 +117,16 @@ fn main() {
     for prior in 3 { for running in 2 { for enable in 2 { for skip in 2 { for kind in 6 {
         route_law(index, prior, running, enable, skip, kind); index += 1;
     } } } } }
+    let lens = [0, 16, 17, 18, 16401, 16640, 16641, 65535];
+    for typ in 3 { for ver in 3 { for len in lens {
+        var h = str(""); h.push((22 + typ) as u8); h.push(3); h.push((2 + ver) as u8); h.push((len >> 8) as u8); h.push((len & 255) as u8);
+        let ok = typ == 1 && ver == 1 && len >= 17 && len <= 16640;
+        let size = rpc_balance::proxy_size(h);
+        law(index, ok, size > 0, size == (if ok { len + 5 } else { -1 })); index += 1;
+    } } }
+    for prior in 2 { for active in 2 { for skip in 2 { for form in 6 {
+        tls_route_law(index, prior, active, skip, form); index += 1;
+    } } } }
 }
 fn record(op: const u8[:], name: const u8[:], uid: const u8[:], ip: i64, port: i64, ready: bool) -> u8[>..] {
     return str("{\"type\":\"", op, "\",\"object\":{\"apiVersion\":\"discovery.k8s.io/v1\",\"kind\":\"EndpointSlice\",\"addressType\":\"IPv4\",\"metadata\":{\"name\":\"", name, "\",\"namespace\":\"ns\",\"uid\":\"", uid, "\",\"resourceVersion\":\"v\",\"labels\":{\"kubernetes.io/service-name\":\"svc\"}},\"ports\":[{\"name\":\"http\",\"protocol\":\"TCP\",\"port\":", port, "}],\"endpoints\":[{\"addresses\":[\"10.0.0.", ip, "\"],\"conditions\":{\"ready\":", if ready { "true" } else { "false" }, "}}]}}");
@@ -325,4 +335,24 @@ fn route_law(index: i64, prior: i64, running: i64, enable: i64, skip: i64, kind:
     let post = a.supervisor.protocol[..] == proto && a.api.protocol[..] == proto && rpc_balance::same_address(a.api.route, expect) && rpc_balance::same_address(a.supervisor.route, expect);
     rpc_balance::stop_agent(a);
     law(index, want, got, post && a.api.protocol.len == 0 && a.supervisor.protocol.len == 0 && a.api.route.port == 0 && a.supervisor.route.port == 0);
+}
+fn tls_route_law(index: i64, prior: i64, active: i64, skip: i64, form: i64) {
+    var agent = rpc_balance::Agent { .. };
+    let url = "https://api.test";
+    if prior == 1 { assert(rpc_balance::select_agent_route(agent, url, true, "", "old:8888", "")); }
+    let fallback = rpc_balance::Address { "server", 9345 };
+    if active == 1 { assert(rpc_balance::start_agent(agent, fallback, 6443, 0)); }
+    let lengths = [0, 127, 128, 16384, 16385, 256];
+    var ca = str(""); while ca.len < lengths[form] { ca.push(48); }
+    if form == 5 { ca[0] = 0; }
+    let ok = rpc_balance::select_agent_route(agent, url, true, "", "https://new:443", if skip == 1 { "*" } else { "" }, ca);
+    let want = active == 0 && (skip == 1 || form == 2 || form == 3);
+    let secure = want && skip == 0;
+    let prior_kept = !want && prior == 1;
+    let name = if secure { "https" } else if prior_kept { "http" } else { "" };
+    let port = if secure { 443 } else if prior_kept { 8888 } else { 0 };
+    let anchor = if secure { ca[..] } else { "" };
+    let post = agent.api.protocol[..] == name && agent.supervisor.protocol[..] == name && agent.api.route.port == port && agent.supervisor.route.port == port && agent.api.proxy_ca[..] == anchor && agent.supervisor.proxy_ca[..] == anchor;
+    rpc_balance::stop_agent(agent);
+    law(index, want, ok, post && agent.api.proxy_ca.len == 0 && agent.supervisor.proxy_ca.len == 0);
 }

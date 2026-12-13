@@ -5,6 +5,8 @@ import os;
 import json;
 import .internal.balance_ip;
 import .internal.balance_proxy;
+import .internal.balance_crypto_tls;
+import .internal.balance_civil;
 import .internal.balance_val;
 
 struct Peer { host: u8[..15] = "", port: i64 = 0 }
@@ -281,6 +283,7 @@ struct Server {
 }
 struct Channel { id: i64 = 0, server: i64 = 0, fd: i64 = 0 }
 struct Supervisor {
+    proxy_ca: u8[..16384]  = "",
     protocol: u8[..8]      = "",
     route:    Address      = Address { .. },
     servers:  Server[65]   = [Server { .. }; 65],
@@ -321,7 +324,7 @@ fn drain(p: Supervisor&, i: i64) {
     p.servers[i].connections = 0;
 }
 fn shutdown(p: Supervisor&) {
-    p.route = Address { .. }; p.protocol = "";
+    p.route = Address { .. }; p.protocol = ""; p.proxy_ca.clear();
     for i in 65 { drain(p, i); p.servers[i] = Server { .. }; }
 }
 fn listed(a: const Address&, members: const Address[:]) -> bool {
@@ -459,6 +462,11 @@ fn interrupted(cancel: i64, until: i64) -> i64 {
 }
 // Attempt each candidate at most once under a shared monotonic deadline.
 fn dial(p: Supervisor&, cancel: i64, ms: i64, local_port: i64 = 0, ipv6: bool = false) -> i64, i64 {
+    if p.protocol[..] == "https" { return 1, 0; }
+    var stream = Session { .. };
+    return dial_stream(p, cancel, ms, local_port, ipv6, stream);
+}
+fn dial_stream(p: Supervisor&, cancel: i64, ms: i64, local_port: i64, ipv6: bool, stream: Session&) -> i64, i64 {
     if cancel < 0 || ms < 1 || ms > 60000 || p.serial == 9223372036854775807 { return 1, 0; }
     if p.route.port != 0 && self_address(p.route, local_port, ipv6) { return 3, 0; }
     let until = clock_ns() + ms * 1000000;
@@ -476,8 +484,7 @@ fn dial(p: Supervisor&, cancel: i64, ms: i64, local_port: i64 = 0, ipv6: bool = 
         attempted = true;
         let left = (until - clock_ns() + 999999) / 1000000;
         if left <= 0 { return 5, 0; }
-        var via = balance_proxy::Route { .. }; if p.route.port != 0 { via.host = p.route.host; via.port = p.route.port; via.scheme = p.protocol; }
-        let fd = balance_proxy::dial_supervisor(via, authority(p.servers[i].addr), left);
+        let fd = proxy_connect(p, p.servers[i].addr, left, until, stream);
         let after = interrupted(cancel, until);
         if after != 0 { if fd > 0 { net::close(fd); } return after, 0; }
         if fd <= 0 { record_result(p, i, true, false); continue; }
@@ -505,19 +512,26 @@ struct Agent {
     due:        i64         = 0, poll_at: i64 = 0, now: i64 = 0, serial: i64 = 0,
 }
 // Freeze one routing decision for both pools before starting the Agent.
-fn install_route(a: Agent&, route: const balance_proxy::Route&) -> bool {
-    if a.fallback.port != 0 || (route.scheme.len > 0 && route.scheme[..] != "http" && route.scheme[..] != "socks5") { return false; }
+fn install_route(a: Agent&, route: const balance_proxy::Route&, ca: const u8[:]) -> bool {
+    if a.fallback.port != 0 { return false; }
+    if route.scheme[..] == "https" {
+        if ca.len < 128 || ca.len > 16384 || ca[0] != 48 { return false; }
+        a.supervisor.proxy_ca = ca; a.api.proxy_ca = ca;
+    } else {
+        if route.scheme.len > 0 && route.scheme[..] != "http" && route.scheme[..] != "socks5" { return false; }
+        a.supervisor.proxy_ca.clear(); a.api.proxy_ca.clear();
+    }
     a.supervisor.route = Address { route.host, route.port }; a.api.route = a.supervisor.route;
     a.supervisor.protocol = route.scheme; a.api.protocol = route.scheme;
     return true;
 }
-fn select_agent_route(a: Agent&, url: const u8[:], enabled: bool, http: const u8[:], https: const u8[:], exclude: const u8[:]) -> bool {
+fn select_agent_route(a: Agent&, url: const u8[:], enabled: bool, http: const u8[:], https: const u8[:], exclude: const u8[:], ca: const u8[:] = "") -> bool {
     var route = balance_proxy::Route { .. };
-    return balance_proxy::select_proxy(url, enabled, http, https, exclude, route) == 0 && install_route(a, route);
+    return balance_proxy::select_proxy(url, enabled, http, https, exclude, route) == 0 && install_route(a, route, ca);
 }
-fn load_agent_route(a: Agent&, url: const u8[:]) -> bool {
+fn load_agent_route(a: Agent&, url: const u8[:], ca: const u8[:] = "") -> bool {
     var route = balance_proxy::Route { .. };
-    return balance_proxy::agent_proxy(url, route) == 0 && install_route(a, route);
+    return balance_proxy::agent_proxy(url, route) == 0 && install_route(a, route, ca);
 }
 fn valid_time(a: const Agent&, now: i64) -> bool {
     return now >= a.now && now <= 9223372033854775807;
@@ -756,6 +770,7 @@ fn start_cached(a: Agent&, fallback: const Address&, api_port: i64, now: i64, sc
     fresh.supervisor.serial = a.supervisor.serial; fresh.api.serial = a.api.serial;
     fresh.supervisor.weighted = a.supervisor.weighted; fresh.api.weighted = a.api.weighted;
     fresh.supervisor.route = a.supervisor.route; fresh.api.route = a.api.route;
+    fresh.supervisor.proxy_ca = a.supervisor.proxy_ca; fresh.api.proxy_ca = a.api.proxy_ca;
     fresh.supervisor.protocol = a.supervisor.protocol; fresh.api.protocol = a.api.protocol;
     if !start_agent(fresh, fallback, api_port, now) { return -1; }
     if rc == 1 {
@@ -779,8 +794,8 @@ fn tick_cached(a: Agent&, now: i64, scheme: const u8[:], path: const u8[:]) -> i
 
 // A loopback listener belongs to one supervisor. Re-check the channel token on
 // every pass because membership and health updates can revoke its descriptor.
-struct Pipe { bytes: u8[..16384] = "", offset: i64 = 0, eof: bool = false }
-struct Session { client: i64 = 0, token: i64 = 0, up: Pipe = Pipe { .. }, down: Pipe = Pipe { .. } }
+struct Pipe { bytes: u8[..16406] = "", offset: i64 = 0, eof: bool = false }
+struct Session { inbox: u8[..16645] = "", tls: balance_crypto_tls::Channel = balance_crypto_tls::Channel { .. }, client: i64 = 0, token: i64 = 0, up: Pipe = Pipe { .. }, down: Pipe = Pipe { .. } }
 struct LocalProxy {
     ipv6:     bool = false,
     listener: i64  = 0, port: i64 = 0, capacity: i64 = 0, active: i64 = 0,
@@ -849,6 +864,7 @@ fn close_local(f: LocalProxy&, p: Supervisor&) {
 fn service_session(s: Session&, p: const Supervisor&) -> i64 {
     let backend = socket_for(p, s.token);
     if backend <= 0 { return -2; }
+    if p.protocol[..] == "https" { return service_https(s, backend); }
     let a = pump(s.client, backend, s.up, s.down.eof);
     if a < 0 { return -1; }
     let b = pump(backend, s.client, s.down, s.up.eof);
@@ -873,7 +889,8 @@ fn poll_local(f: LocalProxy&, p: Supervisor&, cancel: i64, dial_ms: i64) -> i64 
     if client < 0 { return 6; }
     if client == 0 { if !busy { sleep_ms(1); } return 0; }
     if f.active >= f.capacity { net::close(client); f.rejected += 1; return 7; }
-    let code, token = dial(p, cancel, dial_ms, f.port, f.ipv6);
+    var s = Session { .. };
+    let code, token = dial_stream(p, cancel, dial_ms, f.port, f.ipv6, s);
     if code != 0 {
         net::close(client); f.rejected += 1;
         if code == 4 { close_local(f, p); }
@@ -881,7 +898,129 @@ fn poll_local(f: LocalProxy&, p: Supervisor&, cancel: i64, dial_ms: i64) -> i64 
     }
     var slot = f.sessions.len;
     for i in f.sessions.len { if f.sessions[i].client == 0 { slot = i; break; } }
-    let s = Session { client: client, token: token, .. };
+    s.client = client; s.token = token;
     if slot == f.sessions.len { f.sessions.push(s); } else { f.sessions[slot] = s; }
     f.active += 1; f.accepted += 1; return 0;
+}
+
+fn proxy_utc(seconds: i64) -> i64 {
+    var date = balance_civil::Date { .. };
+    if seconds < 0 || balance_civil::from_unix(seconds, date) != 0 { return 0; }
+    return (date.year * 10000 + date.month * 100 + date.day) * 1000000 + seconds / 3600 % 24 * 10000 + seconds / 60 % 60 * 100 + seconds % 60;
+}
+
+// Only accept complete NewSessionTicket messages. No resumption state is stored.
+fn tickets(data: const u8[:]) -> bool {
+    var i = 0;
+    while i < data.len {
+        if data.len - i < 4 || data[i] != 4 { return false; }
+        let n = balance_crypto_tls::big(data, i + 1, 3);
+        if n < 14 || n > data.len - i - 4 { return false; }
+        let end = i + n + 4;
+        let at = i + 13 + data[i + 12];
+        if at + 4 > end { return false; }
+        let length = balance_crypto_tls::big(data, at, 2);
+        let ext = at + 2 + length;
+        if length == 0 || ext + 2 > end || balance_crypto_tls::big(data, ext, 2) != end - ext - 2 { return false; }
+        i = end;
+    }
+    return i > 0;
+}
+fn proxy_record(s: Session&, wire: const u8[:], out: u8[>..]&) -> i64 {
+    if balance_crypto_tls::decrypt(s.tls.rx, wire, 23, out) { return 1; }
+    var control = str("");
+    if balance_crypto_tls::decrypt(s.tls.rx, wire, 21, control) && control == "\x01\x00" { return 2; }
+    if balance_crypto_tls::decrypt(s.tls.rx, wire, 22, control) && tickets(control) { return 0; }
+    return -1;
+}
+fn proxy_handshake(fd: i64, p: const Supervisor&, target: const Address&, until: i64, s: Session&) -> bool {
+    let now = proxy_utc(time_ns() / 1000000000);
+    if now == 0 || !balance_crypto_tls::negotiate(fd, p.route.host, p.proxy_ca, now, "", "", s.tls, false, until) { return false; }
+    let req = balance_proxy::connect_request(authority(target));
+    var wire = str("");
+    if req.len == 0 || !balance_crypto_tls::protect(s.tls.tx, 23, req, wire) || !balance_proxy::send_until(fd, wire, until) { return false; }
+    var head = str("");
+    while head.len < 16384 {
+        if !balance_crypto_tls::receive_before(fd, wire, until) { return false; }
+        let rc = proxy_record(s, wire, head);
+        if rc < 0 || rc == 2 { return false; }
+        let pos = find(head, "\r\n\r\n");
+        if pos >= 0 {
+            if !balance_proxy::connect_ok(head[..pos + 4]) || clock_ns() >= until { return false; }
+            s.down.bytes = head[pos + 4..]; return true;
+        }
+    }
+    return false;
+}
+fn proxy_connect(p: const Supervisor&, target: const Address&, left: i64, until: i64, s: Session&) -> i64 {
+    if p.protocol[..] == "https" {
+        let fd = net::connect_tcp(p.route.host, p.route.port as i32, left as i32);
+        if fd <= 0 { return -1; }
+        if !proxy_handshake(fd, p, target, until, s) {
+            balance_crypto_tls::reset(s.tls); net::close(fd); return -1;
+        }
+        return fd;
+    }
+    var via = balance_proxy::Route { .. };
+    if p.route.port != 0 { via.host = p.route.host; via.port = p.route.port; via.scheme = p.protocol; }
+    return balance_proxy::dial_supervisor(via, authority(target), left);
+}
+
+fn flush_pipe(fd: i64, pipe: Pipe&) -> i64 {
+    let n = net::write_some(fd, pipe.bytes[pipe.offset..]);
+    if !consume(pipe, n) { return -1; }
+    return if n > 0 { 1 } else { 0 };
+}
+fn proxy_up(s: Session&, fd: i64) -> i64 {
+    if s.up.eof { return 0; }
+    if s.up.bytes.len > 0 { return flush_pipe(fd, s.up); }
+    if !s.tls.tx.live {
+        s.up.eof = true;
+        return 1;
+    }
+    var data = str("");
+    let n = net::read_some(s.client, data, 16384);
+    if n == -2 { return 0; }
+    if n < 0 { return -1; }
+    var wire = str("");
+    if n == 0 {
+        if !balance_crypto_tls::protect(s.tls.tx, 21, "\x01\x00", wire) { return -1; }
+        balance_crypto_tls::close(s.tls.tx);
+    } else if !balance_crypto_tls::protect(s.tls.tx, 23, data, wire) { return -1; }
+    s.up.bytes = wire; return 1;
+}
+fn proxy_size(header: const u8[:]) -> i64 {
+    if header.len < 5 { return 5; }
+    let size = balance_crypto_tls::big(header, 3, 2);
+    if balance_crypto_tls::big(header, 0, 3) != 0x170303 || size < 17 || size > 16640 { return -1; }
+    return size + 5;
+}
+fn proxy_down(s: Session&, fd: i64) -> i64 {
+    if s.down.eof { return 0; }
+    if s.down.bytes.len > 0 { return flush_pipe(s.client, s.down); }
+    let size = proxy_size(s.inbox);
+    if size <= s.inbox.len { return -1; }
+    var data = str("");
+    let n = net::read_some(fd, data, size - s.inbox.len);
+    if n == -2 { return 0; }
+    if n <= 0 { return -1; }
+    s.inbox.append(data);
+    if s.inbox.len < size || size == 5 { return 1; }
+    var plain = str("");
+    let rc = proxy_record(s, s.inbox, plain);
+    s.inbox.clear();
+    if rc < 0 { return -1; }
+    if rc == 2 {
+        if !net::shutdown_write(s.client) { return -1; }
+        s.down.eof = true;
+    } else if rc == 1 { s.down.bytes = plain; }
+    return 1;
+}
+fn service_https(s: Session&, backend: i64) -> i64 {
+    let up = proxy_up(s, backend);
+    if up < 0 { return -1; }
+    let down = proxy_down(s, backend);
+    if down < 0 { return -1; }
+    if s.up.eof && s.down.eof { return 2; }
+    return if up + down > 0 { 1 } else { 0 };
 }
