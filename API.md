@@ -50,3 +50,9 @@ open_local(front, ipv6, port, capacity) 只在 127.0.0.1 或 ::1 监听，端口
 poll_local(front, pool, cancel, dial_ms) 先为各存量连接的两个方向分别执行一次非阻塞读或写，再尝试接收一个新客户端。每方向最多暂存 16384 字节，保留部分写入后的剩余数据。读到 EOF 后通知另一端写半关闭，反向传输继续。每轮通过连接令牌重新获取后端，地址移除或健康降级撤销令牌后关闭对应客户端。已有会话不改绑后端。容量不足时关闭新接入的连接。返回 0 表示本轮完成，1 参数错误，3 无目标，4 取消并关闭监听，5 拨号超时，6 监听或拨号失败，7 容量已满。错误计数 errors 是 aborted 中的传输错误子集。取消句柄传 0 表示禁用，正数应使用独立套接字。
 
 dial 增加可选监听端口和地址族以跳过指向自身的候选。识别同端口本地地址、通配地址和 localhost，其他 DNS 别名由配置方排除。拨号超时 1 至 60000 毫秒，所有候选共享。拨号期间单线程暂缓已有连接的调度。未设置转发总时限，不解析 TLS 内容，未实现 TCP 保活调优、SNI 分流或 PROXY 协议。
+
+## Agent 的 HTTP 代理
+
+在 start_agent 之前调用 select_agent_route(agent, url, enabled, http, https, exclude) 或 load_agent_route(agent, url)。后者按 K3S_AGENT_HTTP_PROXY_ALLOWED、HTTP_PROXY、HTTPS_PROXY、NO_PROXY 和小写代理变量读取配置。按初始 URL 选择一次，两个池同时生效。调用失败保留原值，启动方应中止启动。运行中拒绝修改，stop_agent 清空配置。不调用时默认直连。
+
+支持无认证 HTTP CONNECT，选中 HTTPS 或 SOCKS5 代理时返回 false。单次 dial 的所有候选共享同一路由和预算，不会在代理失败后改用直连。连接成功后数据流仍需由上层验证目标 TLS。代理地址指向已知本地监听端点时返回 3。取消在同步握手前后生效，系统 DNS 阻塞可能超过预算。缓存只存后端地址，重启时应重新加载代理配置。
