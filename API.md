@@ -51,8 +51,8 @@ poll_local(front, pool, cancel, dial_ms) 先为各存量连接的两个方向分
 
 dial 增加可选监听端口和地址族以跳过指向自身的候选。识别同端口本地地址、通配地址和 localhost，其他 DNS 别名由配置方排除。拨号超时 1 至 60000 毫秒，所有候选共享。拨号期间单线程暂缓已有连接的调度。未设置转发总时限，不解析 TLS 内容，未实现 TCP 保活调优、SNI 分流或 PROXY 协议。
 
-## Agent 的 HTTP 代理
+## Agent 的 HTTP 和 SOCKS5 代理
 
-在 start_agent 之前调用 select_agent_route(agent, url, enabled, http, https, exclude) 或 load_agent_route(agent, url)。后者按 K3S_AGENT_HTTP_PROXY_ALLOWED、HTTP_PROXY、HTTPS_PROXY、NO_PROXY 和小写代理变量读取配置。按初始 URL 选择一次，两个池同时生效。调用失败保留原值，启动方应中止启动。运行中拒绝修改，stop_agent 清空配置。不调用时默认直连。
+在 start_agent 或 start_cached 之前调用 select_agent_route(agent, url, enabled, http, https, exclude) 或 load_agent_route(agent, url)。后者按 K3S_AGENT_HTTP_PROXY_ALLOWED、HTTP_PROXY、HTTPS_PROXY、NO_PROXY 和小写代理变量读取配置。按初始 URL 选择一次，两个池同时生效。调用失败保留原值，启动方应中止启动。运行中拒绝修改，stop_agent 清空配置。不调用时默认直连。
 
-支持无认证 HTTP CONNECT，选中 HTTPS 或 SOCKS5 代理时返回 false。单次 dial 的所有候选共享同一路由和预算，不会在代理失败后改用直连。连接成功后数据流仍需由上层验证目标 TLS。代理地址指向已知本地监听端点时返回 3。取消在同步握手前后生效，系统 DNS 阻塞可能超过预算。缓存只存后端地址，重启时应重新加载代理配置。
+支持无认证 HTTP CONNECT 和 SOCKS5 TCP CONNECT，选中 HTTPS 代理时返回 false。单次 dial 的所有候选共享同一路由和预算，不会在代理失败后改用直连。连接成功后数据流仍需由上层验证目标 TLS。代理地址指向已知本地监听端点时返回 3。取消在同步握手前后生效，系统 DNS 阻塞可能超过预算。缓存只存后端地址，重启时应重新加载代理配置。
