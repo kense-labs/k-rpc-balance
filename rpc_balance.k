@@ -281,6 +281,7 @@ struct Server {
 }
 struct Channel { id: i64 = 0, server: i64 = 0, fd: i64 = 0 }
 struct Supervisor {
+    protocol: u8[..8]      = "",
     route:    Address      = Address { .. },
     servers:  Server[65]   = [Server { .. }; 65],
     channels: Channel[256] = [Channel { .. }; 256],
@@ -320,7 +321,7 @@ fn drain(p: Supervisor&, i: i64) {
     p.servers[i].connections = 0;
 }
 fn shutdown(p: Supervisor&) {
-    p.route = Address { .. };
+    p.route = Address { .. }; p.protocol = "";
     for i in 65 { drain(p, i); p.servers[i] = Server { .. }; }
 }
 fn listed(a: const Address&, members: const Address[:]) -> bool {
@@ -475,7 +476,7 @@ fn dial(p: Supervisor&, cancel: i64, ms: i64, local_port: i64 = 0, ipv6: bool = 
         attempted = true;
         let left = (until - clock_ns() + 999999) / 1000000;
         if left <= 0 { return 5, 0; }
-        var via = balance_proxy::Route { .. }; if p.route.port != 0 { via.host = p.route.host; via.port = p.route.port; via.scheme = "http"; }
+        var via = balance_proxy::Route { .. }; if p.route.port != 0 { via.host = p.route.host; via.port = p.route.port; via.scheme = p.protocol; }
         let fd = balance_proxy::dial_supervisor(via, authority(p.servers[i].addr), left);
         let after = interrupted(cancel, until);
         if after != 0 { if fd > 0 { net::close(fd); } return after, 0; }
@@ -505,8 +506,9 @@ struct Agent {
 }
 // Freeze one routing decision for both pools before starting the Agent.
 fn install_route(a: Agent&, route: const balance_proxy::Route&) -> bool {
-    if a.fallback.port != 0 || (route.scheme.len > 0 && route.scheme[..] != "http") { return false; }
+    if a.fallback.port != 0 || (route.scheme.len > 0 && route.scheme[..] != "http" && route.scheme[..] != "socks5") { return false; }
     a.supervisor.route = Address { route.host, route.port }; a.api.route = a.supervisor.route;
+    a.supervisor.protocol = route.scheme; a.api.protocol = route.scheme;
     return true;
 }
 fn select_agent_route(a: Agent&, url: const u8[:], enabled: bool, http: const u8[:], https: const u8[:], exclude: const u8[:]) -> bool {
@@ -753,6 +755,8 @@ fn start_cached(a: Agent&, fallback: const Address&, api_port: i64, now: i64, sc
     fresh.now = a.now; fresh.serial = a.serial;
     fresh.supervisor.serial = a.supervisor.serial; fresh.api.serial = a.api.serial;
     fresh.supervisor.weighted = a.supervisor.weighted; fresh.api.weighted = a.api.weighted;
+    fresh.supervisor.route = a.supervisor.route; fresh.api.route = a.api.route;
+    fresh.supervisor.protocol = a.supervisor.protocol; fresh.api.protocol = a.api.protocol;
     if !start_agent(fresh, fallback, api_port, now) { return -1; }
     if rc == 1 {
         if !save_config(fresh.supervisor, scheme, path) { return -1; }

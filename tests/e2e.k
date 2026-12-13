@@ -300,10 +300,15 @@ fn cache_cycle() {
     let v6 = rpc_balance::Address { "::1", 6443 }; let set = [v6];
     var p = rpc_balance::Supervisor { .. };
     assert(rpc_balance::configure(p, set, fallback) && rpc_balance::save_config(p, "https", path));
+    assert(rpc_balance::select_agent_route(a, "https://server.test", true, "", "socks5://proxy.test:1080", ""));
     assert(rpc_balance::start_cached(a, fallback, 9443, 5000000000, "https", path) == 0);
+    assert(a.api.protocol[..] == "socks5" && a.supervisor.protocol[..] == "socks5" && a.api.route.port == 1080 && a.supervisor.route.host[..] == "proxy.test");
     assert(a.api.servers[1].addr.host[..] == "::1" && a.api.servers[1].addr.port == 9443 && a.supervisor.servers[1].addr.port == 6443);
     rpc_balance::stop_agent(a);
+    assert(rpc_balance::select_agent_route(a, "http://server.test", true, "http://proxy.test:8080", "", ""));
     assert(rpc_balance::start_cached(a, fallback, 0, 6000000000, "http", path) == 1 && a.supervisor.servers[1].id == 0);
+    assert(a.api.protocol[..] == "http" && a.supervisor.protocol[..] == "http" && a.supervisor.route.port == 8080);
+    var persisted = str(""); assert(read_file(path, persisted) && find(persisted, "proxy.test") < 0);
     rpc_balance::stop_agent(a);
     assert(delete_file(path) && delete_dir(dir));
     assert(rpc_balance::start_cached(a, fallback, 0, 7000000000, "https", path) == -1 && rpc_balance::wake_at(a) == -1);

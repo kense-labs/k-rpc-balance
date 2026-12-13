@@ -115,7 +115,58 @@ fn connect_ok(header: const u8[:]) -> bool {
     return true;
 }
 
-fn negotiate(fd: i64, request: const u8[:], deadline: i64) -> bool {
+fn socks_request(address: const u8[:]) -> u8[>..] {
+    var dst = Route { .. };
+    if address.len > 263 || !endpoint(lower(address), 0, dst) || dst.port == 0 { return str(""); }
+    var ip: u8[16] = [0; 16]; let n = balance_ip::parse(dst.host, ip);
+    var request = str("\x05\x01\x00");
+    if n == 0 {
+        request.push(3); request.push(dst.host.len as u8); request.append(dst.host);
+    } else {
+        if n == 4 { request.push(1); } else { request.push(4); }
+        request.append(ip[..n]);
+    }
+    request.push((dst.port >> 8) as u8); request.push((dst.port & 255) as u8);
+    return request;
+}
+
+// Return the next exact read boundary, or -1 for a rejected reply.
+fn socks_boundary(reply: const u8[:]) -> i64 {
+    if reply.len < 4 { return 4; }
+    if reply[0] != 5 || reply[1] != 0 || reply[2] != 0 { return -1; }
+    if reply[3] == 1 { return 10; }
+    if reply[3] == 4 { return 22; }
+    if reply[3] != 3 { return -1; }
+    if reply.len < 5 { return 5; }
+    if reply[4] == 0 { return -1; }
+    return 7 + (reply[4] as i64);
+}
+
+fn receive_until(fd: i64, data: u8[>..]&, size: i64, deadline: i64) -> bool {
+    while data.len < size {
+        let left = deadline - clock_ns();
+        if left <= 0 { return false; }
+        let n = net::read_some(fd, data, size - data.len);
+        if n == -2 {
+            if net::poll_read(fd, ((left + 999999) / 1000000) as i32) <= 0 { return false; }
+        } else if n <= 0 { return false; }
+    }
+    return data.len == size && clock_ns() < deadline;
+}
+
+fn socks_connect(fd: i64, request: const u8[:], deadline: i64) -> bool {
+    var method = str(""); var reply = str("");
+    if !send_until(fd, "\x05\x01\x00", deadline) || !receive_until(fd, method, 2, deadline) || method != "\x05\x00" { return false; }
+    if !send_until(fd, request, deadline) { return false; }
+    loop {
+        let size = socks_boundary(reply);
+        if size < 0 { return false; }
+        if reply.len == size { return true; }
+        if !receive_until(fd, reply, size, deadline) { return false; }
+    }
+}
+
+fn send_until(fd: i64, request: const u8[:], deadline: i64) -> bool {
     var offset = 0;
     while offset < request.len {
         if clock_ns() >= deadline { return false; }
@@ -124,6 +175,10 @@ fn negotiate(fd: i64, request: const u8[:], deadline: i64) -> bool {
         if n == 0 { sleep_ms(1); }
         offset += n;
     }
+    return true;
+}
+fn negotiate(fd: i64, request: const u8[:], deadline: i64) -> bool {
+    if !send_until(fd, request, deadline) { return false; }
     // Read exactly through the terminator. The next byte belongs to TLS.
     var header = str("");
     while header.len < 16384 {
@@ -142,13 +197,14 @@ fn negotiate(fd: i64, request: const u8[:], deadline: i64) -> bool {
 
 fn dial_supervisor(route: const Route&, address: const u8[:], ms: i64 = 10000) -> i64 {
     if ms < 1 || ms > 2147483647 { return -1; }
-    let request = connect_request(address);
+    let socks = route.scheme[..] == "socks5";
+    let request = if socks { socks_request(address) } else { connect_request(address) };
     if request.len == 0 { return -1; }
     var dst = Route { .. };
     if !endpoint(lower(address), 0, dst) { return -1; }
     let direct = route.scheme.len == 0 && route.port == 0 && route.host.len == 0;
     if !direct {
-        if route.scheme[..] != "http" || route.port < 1 || route.port > 65535 { return -1; }
+        if (!socks && route.scheme[..] != "http") || route.port < 1 || route.port > 65535 { return -1; }
         var ip: u8[16] = [0; 16];
         if balance_ip::parse(route.host, ip) == 0 && !dns(route.host) { return -1; }
         dst = route;
@@ -156,7 +212,7 @@ fn dial_supervisor(route: const Route&, address: const u8[:], ms: i64 = 10000) -
     let deadline = clock_ns() + ms * 1000000;
     let fd = net::connect_tcp(dst.host, dst.port as i32, ms as i32);
     if fd <= 0 { return -1; }
-    if clock_ns() >= deadline || (!direct && !negotiate(fd, request, deadline)) {
+    if clock_ns() >= deadline || (!direct && !(if socks { socks_connect(fd, request, deadline) } else { negotiate(fd, request, deadline) })) {
         net::close(fd); return -1;
     }
     return fd;

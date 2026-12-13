@@ -114,7 +114,7 @@ fn main() {
             law(index, want, rpc_balance::self_address(target, 6444, family == 1), !rpc_balance::self_address(target, 0, family == 1)); index += 1;
         } }
     }
-    for prior in 2 { for running in 2 { for enable in 2 { for skip in 2 { for kind in 6 {
+    for prior in 3 { for running in 2 { for enable in 2 { for skip in 2 { for kind in 6 {
         route_law(index, prior, running, enable, skip, kind); index += 1;
     } } } } }
 }
@@ -307,19 +307,22 @@ fn route_law(index: i64, prior: i64, running: i64, enable: i64, skip: i64, kind:
     let choices = ["", "http://Proxy:8888", "https://secure:443", "socks5://other", "bad endpoint", "[::1]:3128"];
     var a = rpc_balance::Agent { .. };
     let url = "https://api.test:6443";
+    if prior == 2 { assert(rpc_balance::select_agent_route(a, url, true, "", "socks5://old:8080", "")); }
     if prior == 1 { assert(rpc_balance::select_agent_route(a, url, true, "", "old:8080", "")); }
     let fallback = rpc_balance::Address { "server", 9345 };
     if running == 1 { assert(rpc_balance::start_agent(a, fallback, 6443, 0)); }
     let got = rpc_balance::select_agent_route(a, url, enable == 1, "", choices[kind], if skip == 1 { ".test" } else { "" });
     let direct = enable == 0 || skip == 1 || kind == 0;
-    let want = running == 0 && (direct || kind == 1 || kind == 5);
+    let want = running == 0 && (direct || kind == 1 || kind == 3 || kind == 5);
     var expect = rpc_balance::Address { .. };
-    if !want && prior == 1 { expect = rpc_balance::Address { "old", 8080 }; }
+    if !want && prior > 0 { expect = rpc_balance::Address { "old", 8080 }; }
     if want && !direct { expect = if kind == 1 { rpc_balance::Address { "proxy", 8888 } } else { rpc_balance::Address { "::1", 3128 } }; }
     if running == 0 { assert(rpc_balance::start_agent(a, fallback, 6443, 0)); }
+    if want && !direct && kind == 3 { expect = rpc_balance::Address { "other", 1080 }; }
+    let proto = if expect.port == 0 { "" } else if (want && kind == 3) || (!want && prior == 2) { "socks5" } else { "http" };
     let members = [rpc_balance::Address { "next", 6443 }];
     assert(rpc_balance::stage_addresses(a, members, 1) && rpc_balance::tick(a, 3000000001));
-    let post = rpc_balance::same_address(a.api.route, expect) && rpc_balance::same_address(a.supervisor.route, expect);
+    let post = a.supervisor.protocol[..] == proto && a.api.protocol[..] == proto && rpc_balance::same_address(a.api.route, expect) && rpc_balance::same_address(a.supervisor.route, expect);
     rpc_balance::stop_agent(a);
-    law(index, want, got, post && a.api.route.port == 0 && a.supervisor.route.port == 0);
+    law(index, want, got, post && a.api.protocol.len == 0 && a.supervisor.protocol.len == 0 && a.api.route.port == 0 && a.supervisor.route.port == 0);
 }

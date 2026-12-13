@@ -25,7 +25,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-HTTP route selection and CONNECT adapted from https://github.com/kense-labs/k-net-proxy at 5a68d840d0d5ca011f3d91319e415a817682856c
+HTTP and SOCKS5 route selection and CONNECT adapted from https://github.com/kense-labs/k-net-proxy at a0f2e7f95e7fbbe1c51a33f1f6e51150a0214d3e
 MIT License
 
 Copyright (c) 2026 Kense
