@@ -76,17 +76,7 @@ fn sha256_block(st: Sha256&, blk: const u8[:]) {
 fn sha256_update(st: Sha256&, data: const u8[:]) {
     var pos: i64 = 0;
     st.total_bytes = st.total_bytes + (data.len as u64);
-    if st.buf_len > 0 {
-        let need = 64 - st.buf_len;
-        let take = if data.len < need { data.len } else { need };
-        for i in take { st.buf[st.buf_len + i] = data[i]; }
-        st.buf_len += take;
-        pos += take;
-        if st.buf_len == 64 {
-            sha256_block(st, st.buf[..]);
-            st.buf_len = 0;
-        }
-    }
+
     while pos + 64 <= data.len {
         sha256_block(st, data[pos..pos + 64]);
         pos += 64;

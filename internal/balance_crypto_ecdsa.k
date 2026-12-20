@@ -123,6 +123,9 @@ fn der_int(bytes: const u8[:], out: u8[>..]&) {
     out.append(bytes[first..]);
 }
 fn sign_p256(secret: const u8[:], point: const u8[:], message: const u8[:], out: u8[>..]&) -> bool {
+    return sign_p256_drbg(secret, point, message, 0, out);
+}
+fn sign_p256_drbg(secret: const u8[:], point: const u8[:], message: const u8[:], skip: i64, out: u8[>..]&) -> bool {
     if secret.len != 32 || point.len != 65 { return false; }
     let n = order();
     let d = balance_modular::load(secret);
@@ -151,7 +154,7 @@ fn sign_p256(secret: const u8[:], point: const u8[:], message: const u8[:], out:
     for attempt in 16 {
         v = mac256(k, v);
         let nonce = balance_modular::load(v);
-        if !balance_modular::zero(nonce, 8) && balance_modular::cmp(nonce, n.modulus, 8) < 0 {
+        if attempt >= skip && !balance_modular::zero(nonce, 8) && balance_modular::cmp(nonce, n.modulus, 8) < 0 {
             let p = times_base(f, nonce);
             let x = balance_modular::leave(f, balance_modular::mul(f, p.x, inverse(f, square(f, p.z))));
             let r = reduce_order(n, x);
