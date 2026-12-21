@@ -4,15 +4,15 @@ import .balance_modular;
 import .balance_digest_sha2;
 struct Point { x: balance_modular::Num = balance_modular::Num { .. }, y: balance_modular::Num = balance_modular::Num { .. }, z: balance_modular::Num = balance_modular::Num { .. } }
 struct PublicKey { point: Point = Point { .. }, active: bool = false }
-fn ecdsa_diagnostic(rc: i64) -> const u8[:] { if rc == 0 { return "ok"; } if rc == 1 { return "invalid P-256 public key"; } if rc == 2 { return "unsupported algorithm"; } if rc == 3 { return "invalid signature encoding"; } return "signature mismatch"; }
-fn prime() -> balance_modular::Field { return balance_modular::field("\xff\xff\xff\xff\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"); }
-fn order() -> balance_modular::Field { return balance_modular::field("\xff\xff\xff\xff\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xbc\xe6\xfa\xad\xa7\x17\x9e\x84\xf3\xb9\xca\xc2\xfc\x63\x25\x51"); }
-fn base(f: const balance_modular::Field&) -> Point {
+inline fn ecdsa_diagnostic(rc: i64) -> const u8[:] { if rc == 0 { return "ok"; } if rc == 1 { return "invalid P-256 public key"; } if rc == 2 { return "unsupported algorithm"; } if rc == 3 { return "invalid signature encoding"; } return "signature mismatch"; }
+inline fn prime() -> balance_modular::Field { return balance_modular::field("\xff\xff\xff\xff\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"); }
+inline fn order() -> balance_modular::Field { return balance_modular::field("\xff\xff\xff\xff\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xbc\xe6\xfa\xad\xa7\x17\x9e\x84\xf3\xb9\xca\xc2\xfc\x63\x25\x51"); }
+inline fn base(f: const balance_modular::Field&) -> Point {
     return Point { x: balance_modular::enter(f, balance_modular::load("\x6b\x17\xd1\xf2\xe1\x2c\x42\x47\xf8\xbc\xe6\xe5\x63\xa4\x40\xf2\x77\x03\x7d\x81\x2d\xeb\x33\xa0\xf4\xa1\x39\x45\xd8\x98\xc2\x96")), y: balance_modular::enter(f, balance_modular::load("\x4f\xe3\x42\xe2\xfe\x1a\x7f\x9b\x8e\xe7\xeb\x4a\x7c\x0f\x9e\x16\x2b\xce\x33\x57\x6b\x31\x5e\xce\xcb\xb6\x40\x68\x37\xbf\x51\xf5")), z: f.one };
 }
-fn twice(f: const balance_modular::Field&, a: balance_modular::Num) -> balance_modular::Num { return balance_modular::add(f, a, a); }
-fn square(f: const balance_modular::Field&, a: balance_modular::Num) -> balance_modular::Num { return balance_modular::mul(f, a, a); }
-fn inverse(f: const balance_modular::Field&, a: balance_modular::Num) -> balance_modular::Num {
+inline fn twice(f: const balance_modular::Field&, a: balance_modular::Num) -> balance_modular::Num { return balance_modular::add(f, a, a); }
+inline fn square(f: const balance_modular::Field&, a: balance_modular::Num) -> balance_modular::Num { return balance_modular::mul(f, a, a); }
+inline fn inverse(f: const balance_modular::Field&, a: balance_modular::Num) -> balance_modular::Num {
     let exp = balance_modular::sub_raw(f.modulus, balance_modular::small(2), 8); return balance_modular::power(f, a, exp, 256);
 }
 // Jacobian point doubling for a = -3.
@@ -38,7 +38,7 @@ fn plus(f: const balance_modular::Field&, p: Point, q: Point) -> Point {
     let y = balance_modular::sub(f, balance_modular::mul(f, r, balance_modular::sub(f, v, x)), balance_modular::mul(f, p.y, hhh));
     return Point { x: x, y: y, z: balance_modular::mul(f, p.z, h) };
 }
-fn release(key: PublicKey&) { key = PublicKey { .. }; }
+inline fn release(key: PublicKey&) { key = PublicKey { .. }; }
 fn init(key: PublicKey&, encoded: const u8[:]) -> i64 {
     if encoded.len != 65 || encoded[0] != 4 { return 1; }
     let f = prime(); let x = balance_modular::load(encoded[1..33]); let y = balance_modular::load(encoded[33..]);
@@ -92,7 +92,7 @@ fn mac256(key: const u8[:], data: const u8[:]) -> u8[32] {
     balance_digest_sha2::sha256_update(g, mid);
     return balance_digest_sha2::sha256_final(g);
 }
-fn reduce_order(n: const balance_modular::Field&, x: balance_modular::Num) -> balance_modular::Num {
+inline fn reduce_order(n: const balance_modular::Field&, x: balance_modular::Num) -> balance_modular::Num {
     if balance_modular::cmp(x, n.modulus, 8) >= 0 { return balance_modular::sub_raw(x, n.modulus, 8); }
     return x;
 }
@@ -122,7 +122,7 @@ fn der_int(bytes: const u8[:], out: u8[>..]&) {
     if padded { out.push(0); }
     out.append(bytes[first..]);
 }
-fn sign_p256(secret: const u8[:], point: const u8[:], message: const u8[:], out: u8[>..]&) -> bool {
+inline fn sign_p256(secret: const u8[:], point: const u8[:], message: const u8[:], out: u8[>..]&) -> bool {
     return sign_p256_drbg(secret, point, message, 0, out);
 }
 fn sign_p256_drbg(secret: const u8[:], point: const u8[:], message: const u8[:], skip: i64, out: u8[>..]&) -> bool {

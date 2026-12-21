@@ -25,13 +25,13 @@ fn balance_diagnostic(code: i64) -> const u8[:] {
     if code == 7 { return "connection capacity exhausted"; }
     return "transport failure";
 }
-fn valid(ip: const u8[:]) -> bool {
+inline fn valid(ip: const u8[:]) -> bool {
     var bytes: u8[16] = [0; 16];
     return balance_ip::parse(ip, bytes) == 4 && bytes[0] != 0 && bytes[0] != 127 && bytes[0] < 224 && !(bytes[0] == 169 && bytes[1] == 254);
 }
 // Accept one ordered IPv4 slice per pool. Invalid updates leave the active
 // membership and the round-robin cursor unchanged. A valid empty set clears it.
-fn replace_slice(pool: Pool&, raw: const u8[:]) -> i64 {
+inline fn replace_slice(pool: Pool&, raw: const u8[:]) -> i64 {
     if pool.space.len == 0 || pool.service.len == 0 || pool.port_name.len == 0 || raw.len > 1048576 { return 1; }
     var p = balance_val::Pool { .. }; let root, err = balance_val::parse_json(p, raw);
     if root < 0 || err.len > 0 { return 1; }
@@ -159,7 +159,7 @@ struct Directory {
     shards: Shard[8]  = [Shard { .. }; 8], sequence: i64 = 0,
     peers:  Peer[800] = [Peer { .. }; 800], count: i64 = 0, cursor: i64 = 0,
 }
-fn same_peer(a: const Peer&, b: const Peer&) -> bool {
+inline fn same_peer(a: const Peer&, b: const Peer&) -> bool {
     return a.port == b.port && a.host[..] == b.host[..];
 }
 fn merge_event(d: Directory&, sequence: i64, line: const u8[:]) -> i64 {
@@ -305,7 +305,7 @@ fn address_ok(a: const Address&) -> bool {
     }
     return !numeric && !ends_with(a.host, ".");
 }
-fn same_address(a: const Address&, b: const Address&) -> bool {
+inline fn same_address(a: const Address&, b: const Address&) -> bool {
     return a.port == b.port && a.host[..] == b.host[..];
 }
 fn server_slot(p: const Supervisor&, a: const Address&) -> i64 {
@@ -410,7 +410,7 @@ fn health(p: Supervisor&, id: i64, result: i64) -> bool {
     }
     return false;
 }
-fn weight(state: i64) -> i64 { return if state == PREFERRED { 2 } else { 1 }; }
+inline fn weight(state: i64) -> i64 { return if state == PREFERRED { 2 } else { 1 }; }
 fn dial_order(p: const Supervisor&, order: i64[:], random: rng&) -> i64 {
     if order.len < 65 { return -1; }
     var n = 0; var total = 0; var healthy = 0;
@@ -439,7 +439,7 @@ fn dial_order(p: const Supervisor&, order: i64[:], random: rng&) -> i64 {
     }
     return n;
 }
-fn socket_for(p: const Supervisor&, token: i64) -> i64 {
+inline fn socket_for(p: const Supervisor&, token: i64) -> i64 {
     if token > 0 { for i in 256 { if p.channels[i].id == token { return p.channels[i].fd; } } }
     return -1;
 }
@@ -455,13 +455,13 @@ fn release(p: Supervisor&, token: i64) -> bool {
     }
     return false;
 }
-fn interrupted(cancel: i64, until: i64) -> i64 {
+inline fn interrupted(cancel: i64, until: i64) -> i64 {
     if cancel > 0 && net::poll_read(cancel, 0) != 0 { return 4; }
     if clock_ns() >= until { return 5; }
     return 0;
 }
 // Attempt each candidate at most once under a shared monotonic deadline.
-fn dial(p: Supervisor&, cancel: i64, ms: i64, local_port: i64 = 0, ipv6: bool = false) -> i64, i64 {
+inline fn dial(p: Supervisor&, cancel: i64, ms: i64, local_port: i64 = 0, ipv6: bool = false) -> i64, i64 {
     if p.protocol[..] == "https" { return 1, 0; }
     var stream = Session { .. };
     return dial_stream(p, cancel, ms, local_port, ipv6, stream);
@@ -533,7 +533,7 @@ fn load_agent_route(a: Agent&, url: const u8[:], ca: const u8[:] = "") -> bool {
     var route = balance_proxy::Route { .. };
     return balance_proxy::agent_proxy(url, route) == 0 && install_route(a, route, ca);
 }
-fn valid_time(a: const Agent&, now: i64) -> bool {
+inline fn valid_time(a: const Agent&, now: i64) -> bool {
     return now >= a.now && now <= 9223372033854775807;
 }
 fn start_agent(a: Agent&, fallback: const Address&, api_port: i64, now: i64) -> bool {
@@ -623,7 +623,7 @@ fn take_attempt(a: Agent&, target: Address&) -> i64 {
     }
     return 0;
 }
-fn attempt_slot(a: const Agent&, token: i64) -> i64 {
+inline fn attempt_slot(a: const Agent&, token: i64) -> i64 {
     if token > 0 { for i in 64 { if a.links[i].attempt == token { return i; } } }
     return -1;
 }
@@ -672,12 +672,12 @@ fn parse_address(s: const u8[:], out: Address&) -> bool {
     if !address_ok(a) { return false; }
     out = a; return true;
 }
-fn authority(a: const Address&) -> u8[>..] {
+inline fn authority(a: const Address&) -> u8[>..] {
     if a.port == 0 { return str(""); }
     if contains(a.host, ':') { return str("[", a.host, "]:", a.port); }
     return str(a.host, ":", a.port);
 }
-fn default_address(p: const Supervisor&) -> Address {
+inline fn default_address(p: const Supervisor&) -> Address {
     for i in 65 { if p.servers[i].fallback { return p.servers[i].addr; } }
     return Address { .. };
 }
@@ -720,7 +720,7 @@ fn decode_config(raw: const u8[:], scheme: const u8[:], fallback: const Address&
     }
     out = next; return true;
 }
-fn cache_path(path: const u8[:]) -> bool {
+inline fn cache_path(path: const u8[:]) -> bool {
     if path.len == 0 || contains(path, 0) { return false; }
     let kind = stat_kind(path, false); return kind == 0 || kind == 1;
 }
@@ -825,7 +825,7 @@ fn open_local(f: LocalProxy&, ipv6: bool, port: i64, capacity: i64 = 256) -> i64
     return 0;
 }
 // Commit only the bytes actually written. A blocked write keeps its suffix.
-fn consume(pipe: Pipe&, written: i64) -> bool {
+inline fn consume(pipe: Pipe&, written: i64) -> bool {
     if pipe.eof || pipe.offset < 0 || pipe.offset >= pipe.bytes.len || written < 0 || written > pipe.bytes.len - pipe.offset { return false; }
     pipe.offset += written;
     if pipe.offset == pipe.bytes.len { pipe.bytes.clear(); pipe.offset = 0; }
@@ -903,7 +903,7 @@ fn poll_local(f: LocalProxy&, p: Supervisor&, cancel: i64, dial_ms: i64) -> i64 
     f.active += 1; f.accepted += 1; return 0;
 }
 
-fn proxy_utc(seconds: i64) -> i64 {
+inline fn proxy_utc(seconds: i64) -> i64 {
     var date = balance_civil::Date { .. };
     if seconds < 0 || balance_civil::from_unix(seconds, date) != 0 { return 0; }
     return (date.year * 10000 + date.month * 100 + date.day) * 1000000 + seconds / 3600 % 24 * 10000 + seconds / 60 % 60 * 100 + seconds % 60;
@@ -989,7 +989,7 @@ fn proxy_up(s: Session&, fd: i64) -> i64 {
     } else if !balance_crypto_tls::protect(s.tls.tx, 23, data, wire) { return -1; }
     s.up.bytes = wire; return 1;
 }
-fn proxy_size(header: const u8[:]) -> i64 {
+inline fn proxy_size(header: const u8[:]) -> i64 {
     if header.len < 5 { return 5; }
     let size = balance_crypto_tls::big(header, 3, 2);
     if balance_crypto_tls::big(header, 0, 3) != 0x170303 || size < 17 || size > 16640 { return -1; }

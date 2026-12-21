@@ -339,6 +339,7 @@ fn extra_balance_checks() {
             let lp = net::listen_tcp("127.0.0.1", 0); assert(lp > 0); defer net::close(lp);
             let c1, c2 = pair(lp); defer net::close(c1); defer net::close(c2);
             assert(net::write_all(c1, "x"));
+            assert(net::poll_read(c2, 500) != 0);
             var su = rpc_balance::Session { client: c2, .. }; su.tls.tx.live = true; su.tls.tx.seq = 0xffffffffffffffff;
             assert(rpc_balance::proxy_up(su, c1) == -1);
             proc_wait(ch); proc_close(ch);

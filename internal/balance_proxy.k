@@ -4,10 +4,10 @@ import std;
 import .balance_ip;
 import os;
 struct Route { scheme: u8[..8] = "", host: u8[..253] = "", port: i64 = 0 }
-fn proxy_diagnostic(rc: i64) -> const u8[:] {
+inline fn proxy_diagnostic(rc: i64) -> const u8[:] {
     if rc == 0 { return "ok"; } if rc == 1 { return "invalid destination"; } if rc == 2 { return "invalid proxy endpoint"; } return "invalid exclusion";
 }
-fn lower(s: const u8[:]) -> u8[>..] {
+inline fn lower(s: const u8[:]) -> u8[>..] {
     var v = str(""); for c in s { v.push(if c >= 65 && c <= 90 { c + 32 } else { c }); } return v;
 }
 fn dns(s: const u8[:]) -> bool {
@@ -19,7 +19,7 @@ fn dns(s: const u8[:]) -> bool {
     }
     return !numeric;
 }
-fn port_number(raw: const u8[:]) -> i64 {
+inline fn port_number(raw: const u8[:]) -> i64 {
     if raw.len == 0 || raw.len > 5 { return -1; } var v = 0; for c in raw { if c < 48 || c > 57 { return -1; } v = v * 10 + c - 48; }
     if v == 0 || v > 65535 { return -1; } return v;
 }
@@ -79,7 +79,7 @@ fn select_proxy(url: const u8[:], enabled: bool, http: const u8[:], https: const
     var selected = Route { .. }; if !endpoint(lower(if given { authority } else { proxy }), port, selected) { return 2; }
     selected.scheme = kind; out = selected; return 0;
 }
-fn setting(upper: const u8[:], small: const u8[:]) -> u8[>..] {
+inline fn setting(upper: const u8[:], small: const u8[:]) -> u8[>..] {
     var v = str(""); if !env(upper, v) || v.len == 0 { let exists = env(small, v); } return v;
 }
 fn agent_proxy(url: const u8[:], out: Route&) -> i64 {

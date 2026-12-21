@@ -23,21 +23,21 @@ struct Sha256 {
     total_bytes: u64    = 0,
 }
 
-fn sha256_init() -> Sha256 {
+inline fn sha256_init() -> Sha256 {
     return Sha256 { .. };
 }
 
 fn sha256_block(st: Sha256&, blk: const u8[:]) {
-    var w: u32[64] = [0; 64];
+    if blk.len < 64 { return; } var w: u32[64] = [0; 64];
     for i in 16 {
         let j = i * 4;
         w[i] = ((blk[j] as u32) << 24) | ((blk[j + 1] as u32) << 16) |
                ((blk[j + 2] as u32) << 8) | blk[j + 3];
     }
     for i in 16..64 {
-        let s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        let s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        let wm15 = w[(i - 15) & 63]; let s0 = rotr(wm15, 7) ^ rotr(wm15, 18) ^ (wm15 >> 3);
+        let wm2 = w[(i - 2) & 63]; let s1 = rotr(wm2, 17) ^ rotr(wm2, 19) ^ (wm2 >> 10);
+        w[i] = w[(i - 16) & 63] + s0 + w[(i - 7) & 63] + s1;
     }
     var a = st.h[0];
     var b = st.h[1];
@@ -82,7 +82,7 @@ fn sha256_update(st: Sha256&, data: const u8[:]) {
         pos += 64;
     }
     while pos < data.len {
-        st.buf[st.buf_len] = data[pos];
+        st.buf[st.buf_len & 63] = data[pos];
         st.buf_len += 1;
         pos += 1;
     }
@@ -90,18 +90,18 @@ fn sha256_update(st: Sha256&, data: const u8[:]) {
 
 fn sha256_final(st: Sha256&) -> u8[32] {
     let bits = st.total_bytes * 8;
-    st.buf[st.buf_len] = 0x80;
+    st.buf[st.buf_len & 63] = 0x80;
     st.buf_len += 1;
     if st.buf_len > 56 {
         while st.buf_len < 64 {
-            st.buf[st.buf_len] = 0;
+            st.buf[st.buf_len & 63] = 0;
             st.buf_len += 1;
         }
         sha256_block(st, st.buf[..]);
         st.buf_len = 0;
     }
     while st.buf_len < 56 {
-        st.buf[st.buf_len] = 0;
+        st.buf[st.buf_len & 63] = 0;
         st.buf_len += 1;
     }
     for i in 8 {
@@ -129,7 +129,7 @@ fn sha256(data: const u8[:]) -> u8[32] {
 fn hex_encode(data: const u8[:], out: u8[>..]&) {
     let digits = "0123456789abcdef";
     for b in data {
-        out.push(digits[(b >> 4) as i64]);
+        out.push(digits[((b >> 4) & 15) as i64]);
         out.push(digits[(b & 15) as i64]);
     }
 }

@@ -73,12 +73,12 @@ fn mul(a: Field, b: Field) -> Field {
         if k >= 17 { r.a[k - 17] += 19 * a.a[i] * b.a[j]; } else { r.a[k] += a.a[i] * b.a[j]; } } }
     return reduce_field(r);
 }
-fn equal(a: Field, b: Field) -> bool { for i in 17 { if a.a[i] != b.a[i] { return false; } } return true; }
+inline fn equal(a: Field, b: Field) -> bool { for i in 17 { if a.a[i] != b.a[i] { return false; } } return true; }
 fn power(x: Field, exponent: const u8[:]) -> Field {
     var r = ONE; for i in 255 { let k = 254 - i; r = mul(r, r);
         if ((exponent[k / 8] >> (k % 8)) & 1) != 0 { r = mul(r, x); } } return r;
 }
-fn identity() -> Point { return Point { ZERO, ONE, ONE, ZERO }; }
+inline fn identity() -> Point { return Point { ZERO, ONE, ONE, ZERO }; }
 fn unpack(s: const u8[:]) -> Point, bool {
     if s.len != 32 { return identity(), false; }
     var y = ZERO; for j in 255 { y.a[j / 15] |= (((s[j / 8] as i64) >> (j % 8)) & 1) << (j % 15); }
@@ -105,7 +105,7 @@ fn scale(p: Point, s: const u8[:]) -> Point {
 fn same(p: Point, q: Point) -> bool {
     return equal(mul(p.x, q.z), mul(p.z, q.x)) && equal(mul(p.y, q.z), mul(p.z, q.y));
 }
-fn canonical(s: const u8[:]) -> bool {
+inline fn canonical(s: const u8[:]) -> bool {
     for j in 32 { let k = 31 - j; if s[k] != ORDER[k] { return s[k] < ORDER[k]; } } return false;
 }
 fn verify_signature(key: const u8[:], msg: const u8[:], sig: const u8[:]) -> bool {
@@ -186,21 +186,21 @@ struct Sha256 {
     total_bytes: u64    = 0,
 }
 
-fn sha256_init() -> Sha256 {
+inline fn sha256_init() -> Sha256 {
     return Sha256 { .. };
 }
 
 fn sha256_block(st: Sha256&, blk: const u8[:]) {
-    var w: u32[64] = [0; 64];
+    if blk.len < 64 { return; } var w: u32[64] = [0; 64];
     for i in 16 {
         let j = i * 4;
         w[i] = ((blk[j] as u32) << 24) | ((blk[j + 1] as u32) << 16) |
                ((blk[j + 2] as u32) << 8) | blk[j + 3];
     }
     for i in 16..64 {
-        let s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        let s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        let wm15 = w[(i - 15) & 63]; let s0 = rotr(wm15, 7) ^ rotr(wm15, 18) ^ (wm15 >> 3);
+        let wm2 = w[(i - 2) & 63]; let s1 = rotr(wm2, 17) ^ rotr(wm2, 19) ^ (wm2 >> 10);
+        w[i] = w[(i - 16) & 63] + s0 + w[(i - 7) & 63] + s1;
     }
     var a = st.h[0];
     var b = st.h[1];
@@ -255,7 +255,7 @@ fn sha256_update(st: Sha256&, data: const u8[:]) {
         pos += 64;
     }
     while pos < data.len {
-        st.buf[st.buf_len] = data[pos];
+        st.buf[st.buf_len & 63] = data[pos];
         st.buf_len += 1;
         pos += 1;
     }
@@ -263,18 +263,18 @@ fn sha256_update(st: Sha256&, data: const u8[:]) {
 
 fn sha256_final(st: Sha256&) -> u8[32] {
     let bits = st.total_bytes * 8;
-    st.buf[st.buf_len] = 0x80;
+    st.buf[st.buf_len & 63] = 0x80;
     st.buf_len += 1;
     if st.buf_len > 56 {
         while st.buf_len < 64 {
-            st.buf[st.buf_len] = 0;
+            st.buf[st.buf_len & 63] = 0;
             st.buf_len += 1;
         }
         sha256_block(st, st.buf[..]);
         st.buf_len = 0;
     }
     while st.buf_len < 56 {
-        st.buf[st.buf_len] = 0;
+        st.buf[st.buf_len & 63] = 0;
         st.buf_len += 1;
     }
     for i in 8 {
@@ -302,7 +302,7 @@ fn sha256(data: const u8[:]) -> u8[32] {
 fn hex_encode(data: const u8[:], out: u8[>..]&) {
     let digits = "0123456789abcdef";
     for b in data {
-        out.push(digits[(b >> 4) as i64]);
+        out.push(digits[((b >> 4) & 15) as i64]);
         out.push(digits[(b & 15) as i64]);
     }
 }
@@ -371,7 +371,7 @@ fn mac(key: const u8[:], nonce: const u8[:], aad: const u8[:], ct: const u8[:]) 
         out[i] = v as! u8; carry = v / 256; }
     return out;
 }
-fn aead_diagnostic(k: const u8[:], n: const u8[:], len: i64) -> const u8[:] {
+inline fn aead_diagnostic(k: const u8[:], n: const u8[:], len: i64) -> const u8[:] {
     if k.len != 32 || n.len != 12 || len < 0 || len > 274877906880 { return "invalid length"; } return "";
 }
 fn seal_message(k: const u8[:], n: const u8[:], aad: const u8[:], msg: const u8[:], out: u8[>..]&) -> bool {
@@ -401,7 +401,7 @@ fn big(s: const u8[:], at: i64, n: i64) -> i64 {
     if at < 0 || at + n > s.len { return -1; } var x = 0; for j in n { x = x * 256 + s[at + j]; } return x;
 }
 struct Session { key: u8[32] = [0; 32], iv: u8[12] = [0; 12], seq: u64 = 0, live: bool = false }
-fn close(c: Session&) { c = Session { .. }; }
+inline fn close(c: Session&) { c = Session { .. }; }
 fn install(c: Session&, secret: const u8[:]) {
     c.key = derive(secret, "key", "", 32); let iv = derive(secret, "iv", "", 12);
     for i in 12 { c.iv[i] = iv[i]; } c.seq = 0; c.live = true;
@@ -565,7 +565,7 @@ fn x25519(scalar: const u8[:], peer: const u8[:], out: u8[:]) -> bool {
     return true;
 }
 
-fn put16(buf: u8[>..]&, value: i64) {
+inline fn put16(buf: u8[>..]&, value: i64) {
     buf.push((value >> 8) as! u8);
     buf.push(value as! u8);
 }
@@ -647,7 +647,7 @@ fn reset(channel: Channel&) {
     close(channel.rx);
     close(channel.tx);
 }
-fn handshake(fd: i64, host: const u8[:], trust: const u8[:], now: i64, channel: Channel&) -> bool {
+inline fn handshake(fd: i64, host: const u8[:], trust: const u8[:], now: i64, channel: Channel&) -> bool {
     return negotiate(fd, host, trust, now, "", "", channel);
 }
 fn mutual(fd: i64, host: const u8[:], trust: const u8[:], now: i64, leaf: const u8[:], seed: const u8[:], channel: Channel&) -> bool {
@@ -817,7 +817,7 @@ fn sign_ed25519(seed: const u8[:], key: const u8[:], message: const u8[:], signa
 }
 
 // In-handshake CertificateRequest with empty context. No post-handshake auth.
-fn requests_ed25519(s: const u8[:]) -> bool {
+inline fn requests_ed25519(s: const u8[:]) -> bool {
     return requests_scheme(s, 0x0807);
 }
 fn requests_scheme(s: const u8[:], wanted: i64) -> bool {
@@ -857,7 +857,7 @@ fn requests_scheme(s: const u8[:], wanted: i64) -> bool {
 }
 // RFC 5915 ECPrivateKey with namedCurve P-256 and uncompressed publicKey.
 // The other accepted format is the legacy raw 32-byte Ed25519 seed.
-fn client_scheme(secret: const u8[:]) -> i64 {
+inline fn client_scheme(secret: const u8[:]) -> i64 {
     if secret.len == 32 { return 0x0807; }
     if secret.len != 121 || secret[..7] != "\x30\x77\x02\x01\x01\x04\x20" { return 0; }
     if secret[39..56] != "\xa0\x0a\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\xa1\x44\x03\x42\x00" || secret[56] != 4 { return 0; }

@@ -10,11 +10,11 @@ fn load(s: const u8[:]) -> Num {
 fn store(a: Num, dst: u8[:]) {
     for i in dst.len { dst[dst.len - i - 1] = (a.w[i / 4] >> (8 * (i % 4))) as! u8; }
 }
-fn small(v: u64) -> Num { var a = Num { .. }; a.w[0] = v; return a; }
+inline fn small(v: u64) -> Num { var a = Num { .. }; a.w[0] = v; return a; }
 fn cmp(a: Num, b: Num, n: i64) -> i64 {
     var j = n; while j > 0 { j -= 1; if a.w[j] != b.w[j] { return if a.w[j] < b.w[j] { -1 } else { 1 }; } } return 0;
 }
-fn zero(a: Num, n: i64) -> bool { for i in n { if a.w[i] != 0 { return false; } } return true; }
+inline fn zero(a: Num, n: i64) -> bool { for i in n { if a.w[i] != 0 { return false; } } return true; }
 fn sub_raw(a: Num, b: Num, n: i64) -> Num {
     var z = Num { .. }; var borrow: u64 = 0;
     for i in n { let v = a.w[i] - b.w[i] - borrow; z.w[i] = v & MASK; borrow = v >> 63; }
@@ -56,7 +56,7 @@ fn mul(f: const Field&, a: Num, b: Num) -> Num {
     if t[n + n] != 0 || cmp(z, f.modulus, n) >= 0 { return sub_raw(z, f.modulus, n); } return z;
 }
 fn leave(f: const Field&, a: Num) -> Num { return mul(f, a, small(1)); }
-fn bit(a: Num, pos: i64) -> bool { return ((a.w[pos / 32] >> (pos % 32)) & 1) != 0; }
+inline fn bit(a: Num, pos: i64) -> bool { return ((a.w[pos / 32] >> (pos % 32)) & 1) != 0; }
 fn power(f: const Field&, base: Num, exponent: Num, bits: i64) -> Num {
     var v = f.one; var i = bits; while i > 0 { i -= 1; v = mul(f, v, v); if bit(exponent, i) { v = mul(f, v, base); } } return v;
 }

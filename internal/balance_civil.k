@@ -1,13 +1,13 @@
 namespace balance_civil;
 import std;
 struct Date { year: i64 = 1, month: i64 = 1, day: i64 = 1 }
-fn civil_diagnostic(rc: i64) -> const u8[:] { if rc == 0 { return "ok"; } if rc == 1 { return "invalid date"; } return "outside years 1-9999"; }
-fn month_days(y: i64, m: i64) -> i64 {
+inline fn civil_diagnostic(rc: i64) -> const u8[:] { if rc == 0 { return "ok"; } if rc == 1 { return "invalid date"; } return "outside years 1-9999"; }
+inline fn month_days(y: i64, m: i64) -> i64 {
     if y < 1 || y > 9999 || m < 1 || m > 12 { return 0; }
     if m == 2 && y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { return 29; }
     let lengths = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]; return lengths[m - 1];
 }
-fn before_year(y: i64) -> i64 {
+inline fn before_year(y: i64) -> i64 {
     if y < 1 || y > 10000 { return -1; } let n = y - 1; return 365 * n + n / 4 - n / 100 + n / 400;
 }
 // Zero-based day from 0001-01-01, or -1 for a malformed date.

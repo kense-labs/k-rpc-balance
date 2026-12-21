@@ -69,12 +69,12 @@ fn mul(a: Field, b: Field) -> Field {
         if k >= 17 { r.a[k - 17] += 19 * a.a[i] * b.a[j]; } else { r.a[k] += a.a[i] * b.a[j]; } } }
     return reduce_field(r);
 }
-fn equal(a: Field, b: Field) -> bool { for i in 17 { if a.a[i] != b.a[i] { return false; } } return true; }
+inline fn equal(a: Field, b: Field) -> bool { for i in 17 { if a.a[i] != b.a[i] { return false; } } return true; }
 fn power(x: Field, exponent: const u8[:]) -> Field {
     var r = ONE; for i in 255 { let k = 254 - i; r = mul(r, r);
         if ((exponent[k / 8] >> (k % 8)) & 1) != 0 { r = mul(r, x); } } return r;
 }
-fn identity() -> Point { return Point { ZERO, ONE, ONE, ZERO }; }
+inline fn identity() -> Point { return Point { ZERO, ONE, ONE, ZERO }; }
 fn unpack(s: const u8[:]) -> Point, bool {
     if s.len != 32 { return identity(), false; }
     var y = ZERO; for j in 255 { y.a[j / 15] |= (((s[j / 8] as i64) >> (j % 8)) & 1) << (j % 15); }
@@ -101,7 +101,7 @@ fn scale(p: Point, s: const u8[:]) -> Point {
 fn same(p: Point, q: Point) -> bool {
     return equal(mul(p.x, q.z), mul(p.z, q.x)) && equal(mul(p.y, q.z), mul(p.z, q.y));
 }
-fn canonical(s: const u8[:]) -> bool {
+inline fn canonical(s: const u8[:]) -> bool {
     for j in 32 { let k = 31 - j; if s[k] != ORDER[k] { return s[k] < ORDER[k]; } } return false;
 }
 fn verify_signature(key: const u8[:], msg: const u8[:], sig: const u8[:]) -> bool {
@@ -314,7 +314,7 @@ fn p256_cert(s: const u8[:], now: i64, ca: bool, host: const u8[:], cert: Certif
     cert.pub.first += 1;
     return constraints(s, t, ca, host, cert);
 }
-fn p256_verify(point: const u8[:], data: const u8[:], signature: const u8[:]) -> bool {
+inline fn p256_verify(point: const u8[:], data: const u8[:], signature: const u8[:]) -> bool {
     var key = balance_crypto_ecdsa::PublicKey { .. };
     return balance_crypto_ecdsa::init(key, point) == 0 && balance_crypto_ecdsa::verify_ecdsa(key, "ECDSA-P256-SHA256-DER", data, signature) == 0;
 }
